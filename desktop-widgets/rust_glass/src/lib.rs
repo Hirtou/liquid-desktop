@@ -1,4 +1,4 @@
-﻿//! Liquid Desktop — расчёт стекла на Rust (подключается из glass.py, numpy-версия остаётся запасной).
+//! Liquid Desktop — расчёт стекла на Rust (подключается из glass.py, numpy-версия остаётся запасной).
 //!
 //! Повторяет glass.py один в один (те же формулы, тот же порядок действий в f32):
 //!   blur_lum — размытие уменьшенного снимка (три box-размытия ≈ гаусс, края — копия крайнего ряда) + яркость;
@@ -388,8 +388,66 @@ fn glow<'py>(
 }
 
 
+/// Фон превью в каталоге (main._scene): мягкий градиент с тремя цветными пятнами, как обои.
+/// Те же формулы, что в numpy-версии; numpy считал его 110–150 мс на каждый размер карточки.
+#[pyfunction]
+fn scene<'py>(py: Python<'py>, w: usize, h: usize, dark: bool) -> PyResult<Bound<'py, PyArray3<u8>>> {
+    if w == 0 || h == 0 {
+        return Err(PyValueError::new_err("пустой размер"));
+    }
+    let blobs: [(f32, f32, [f32; 3]); 3] = if dark {
+        [(0.18, 0.30, [0.95, 0.42, 0.30]), (0.80, 0.25, [0.30, 0.55, 1.0]), (0.55, 0.85, [0.75, 0.35, 0.95])]
+    } else {
+        [(0.15, 0.25, [1.0, 0.55, 0.42]), (0.85, 0.30, [0.35, 0.70, 1.0]), (0.55, 0.90, [0.98, 0.80, 0.30])]
+    };
+    let out = py.allow_threads(|| {
+        // exp(-(du² + dv²)) = exp(-du²) · exp(-dv²): экспоненты — по столбцам и строкам заранее, в цикле только умножение
+        let ex: Vec<[f32; 3]> = (0..w).map(|x| {
+            let u = x as f32 / w as f32;
+            let mut e = [0.0f32; 3];
+            for (b, (bx, _, _)) in blobs.iter().enumerate() {
+                let du = (u - bx) / 0.22;
+                e[b] = (-(du * du)).exp();
+            }
+            e
+        }).collect();
+        let mut out = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let v = y as f32 / h as f32;
+            let mut ey = [0.0f32; 3];
+            for (b, (_, by, _)) in blobs.iter().enumerate() {
+                let dv = (v - by) / 0.30;
+                ey[b] = (-(dv * dv)).exp() * 0.85;
+            }
+            for x in 0..w {
+                let u = x as f32 / w as f32;
+                let mut c = if dark {
+                    [0.10 + 0.12 * v, 0.10 + 0.06 * u, 0.20 + 0.10 * (1.0 - u)]
+                } else {
+                    [0.93 - 0.08 * v, 0.88 + 0.06 * u, 0.92 + 0.05 * v]
+                };
+                for (b, (_, _, col)) in blobs.iter().enumerate() {
+                    let a = ex[x][b] * ey[b];
+                    for k in 0..3 {
+                        c[k] = c[k] * (1.0 - a) + col[k] * a;
+                    }
+                }
+                let o = (y * w + x) * 3;
+                for k in 0..3 {
+                    out[o + k] = (c[k] * 255.0).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        out
+    });
+    let arr = Array3::from_shape_vec((h, w, 3), out).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
+
 #[pymodule]
 fn liquid_glass(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(scene, m)?)?;
     m.add_function(wrap_pyfunction!(blur_lum, m)?)?;
     m.add_function(wrap_pyfunction!(tone, m)?)?;
     m.add_function(wrap_pyfunction!(finish, m)?)?;

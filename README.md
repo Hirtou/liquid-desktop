@@ -5,7 +5,7 @@
 **Glass desktop widgets and a Dynamic Island for Windows**
 **Стеклянные виджеты рабочего стола и «Динамический остров» для Windows**
 
-![status](https://img.shields.io/badge/status-alpha-000000?style=flat-square)
+![status](https://img.shields.io/badge/status-beta-000000?style=flat-square)
 ![platform](https://img.shields.io/badge/Windows-10%20%7C%2011-ffffff?style=flat-square&labelColor=000000)
 ![python](https://img.shields.io/badge/Python-3.12-ffffff?style=flat-square&labelColor=000000)
 ![license](https://img.shields.io/badge/license-MIT-000000?style=flat-square)
@@ -33,8 +33,8 @@ Like the project? [Support the author on Boosty](https://boosty.to/liquiddesktop
 </div>
 
 > [!WARNING]
-> **Alpha version.** This is an early build — expect bugs, rough edges and changes between versions.
-> **Альфа-версия.** Это ранняя сборка — возможны баги, недоделки и изменения между версиями.
+> **Beta version.** The main features are done and tested — bugs are still possible, please report them.
+> **Бета-версия.** Основное готово и проверено — баги ещё возможны, сообщайте о них.
 
 ---
 
@@ -124,7 +124,7 @@ If the island has **Start with Windows** on, the widgets also bring it back when
 
 Your settings are saved to `config.json` inside each folder. They are personal and are not part of the repository.
 
-### Known limitations (alpha)
+### Known limitations (beta)
 
 - Windows only. The GPU widget reads NVIDIA cards from the driver, AMD Radeon and Intel through Windows itself
   (temperature shows up when the driver reports it; integrated graphics often does not).
@@ -235,7 +235,7 @@ Liquid Desktop — две небольшие программы с открыт�
 
 Настройки сохраняются в `config.json` в каждой папке. Они личные и в репозиторий не попадают.
 
-### Ограничения (альфа)
+### Ограничения (бета)
 
 - Только Windows. Виджет «Видеокарта»: NVIDIA — напрямую из драйвера, AMD Radeon и Intel — средствами самой Windows
   (температура есть, когда её отдаёт драйвер; у встроенной графики её часто нет).

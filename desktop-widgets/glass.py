@@ -435,9 +435,97 @@ def capture_many(monitor, rects):
     return [None if c is None else next(shots) for c in clipped]
 
 
-def capture(win, monitor, inset, w, h, dpr):
+def capture(win, monitor, inset, w, h, dpr, wpe=False):
     """Что под одной карточкой, с запасом PAD; размер в логических пикселях."""
-    return capture_many(monitor, [capture_rect(win, inset, w, h, dpr)])[0]
+    rect = capture_rect(win, inset, w, h, dpr)
+    return (capture_many_wpe if wpe else capture_many)(monitor, [rect])[0]
+
+
+# ---------- кадр Wallpaper Engine («видно в стримах») ----------
+# Окно, которое видно Discord и OBS, не может снимать экран под собой (снимет само себя). Но живые обои рисует
+# отдельное окно Wallpaper Engine (WPEVideoWallpaper и т. п.) — с его собственного DC кадр снимается напрямую,
+# наших окон в нём нет (проверено 26.11.2026: BitBlt и PrintWindow дают кадр видео обоих мониторов).
+
+_WPE = {"at": 0.0, "wins": []}
+
+
+def wpe_windows():
+    """[(hwnd, (l, t, r, b))] — видимые большие окна процесса живых обоев (физ. пиксели); раз в 2 с заново."""
+    now = time.monotonic()
+    if now - _WPE["at"] < 2.0:
+        return _WPE["wins"]
+    _WPE["at"] = now
+    pids = {p.pid for p in psutil.process_iter(["name"])
+            if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe")}
+    out = []
+    if pids:
+        pid = wt.DWORD()
+
+        def add(h):
+            user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            if pid.value in pids and user32.IsWindowVisible(h):
+                r = wt.RECT()
+                user32.GetWindowRect(h, ctypes.byref(r))
+                if r.right - r.left >= 320 and r.bottom - r.top >= 200:
+                    out.append((h, (r.left, r.top, r.right, r.bottom)))
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def child(h, _):
+            add(h)
+            return True
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def top(h, _):
+            add(h)
+            user32.EnumChildWindows(h, child, 0)
+            return True
+        user32.EnumWindows(top, 0)
+    _WPE["wins"] = out
+    return out
+
+
+def _grab_window(hwnd, x, y, w, h):
+    """Кусок окна hwnd (x, y — от его левого верхнего угла, физ. пиксели) -> BGRA (h, w, 4) копия или None."""
+    wdc = user32.GetDC(hwnd)
+    if not wdc:
+        return None
+    mdc = gdi32.CreateCompatibleDC(wdc)
+    bmi = _BMI(ctypes.sizeof(_BMI), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = ctypes.c_void_p()
+    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+    old = gdi32.SelectObject(mdc, bmp)
+    try:
+        if not gdi32.BitBlt(mdc, 0, 0, w, h, wdc, x, y, 0x00CC0020):  # SRCCOPY
+            return None
+        return np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (h, w, 4)).copy()
+    finally:
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(hwnd, wdc)
+
+
+def capture_many_wpe(monitor, rects):
+    """Как capture_many, но кадр берётся из окна Wallpaper Engine, а не с экрана. Нет окна — None (тогда обои)."""
+    wins = wpe_windows()
+    out = []
+    for x, y, pw, ph, W, H in rects:
+        cx, cy = x + pw // 2, y + ph // 2
+        hit = next(((h, r) for h, r in wins if r[0] <= cx < r[2] and r[1] <= cy < r[3]), None)
+        if hit is None:
+            out.append(None)
+            continue
+        h, (l, t, rr, b) = hit
+        c = (max(x, l), max(y, t), min(x + pw, rr), min(y + ph, b))
+        bgra = _grab_window(h, c[0] - l, c[1] - t, c[2] - c[0], c[3] - c[1])
+        if bgra is None:
+            out.append(None)
+            continue
+        pads = ((c[1] - y, y + ph - c[3]), (c[0] - x, x + pw - c[2]), (0, 0))
+        if any(a or z for a, z in pads):
+            bgra = np.pad(bgra, pads, mode="edge")
+        out.append(_shrink(bgra, *small_size(W, H)))
+    return out
 
 
 # ---------- обои ----------
@@ -680,17 +768,121 @@ else:
 _rust_told = False
 
 
+BLUR_MAX_R = 10.0  # радиус размытия (в уменьшенной копии) у ползунка на 10 — как в 0.4.4
+
+
+def blur_radius(v):
+    """Ползунок «Размытие» 0..10 -> радиус, как в 0.4.4 (ползунок = радиус; дробный — плавно между соседними).
+    26.11.2026 ставили кривую (10 — прежние 6): стекло по умолчанию стало почти прозрачным, и тестер сказал
+    «размытие не работает» — вернули как было (28.11.2026)."""
+    v = BLUR if v is None else max(0.0, min(10.0, float(v)))
+    return BLUR_MAX_R * v / 10
+
+
+def _blur_frac(fn, small, r):
+    """Размытие с дробным радиусом: два целых соседних и смесь между ними. fn(small, r_int) -> (float-массив, яркость)."""
+    lo = int(r)
+    f = r - lo
+    a, lum = fn(small, lo)
+    if f < 0.02:
+        return a, lum
+    b, lum_b = fn(small, lo + 1)
+    return a * (1 - f) + b * f, lum * (1 - f) + lum_b * f
+
+
+# Страховка читаемости (26.11.2026, проверка 1809 вариантов: фоны × темы × настройки). Тема оформления красит
+# стекло своим оттенком (Закат — персиковый, Сакура — розовый), изморозь с малой заливкой пропускает фон — и над
+# светлыми обоями белый текст тонул в светлом стекле, над тёмными — тёмный в тёмном. После расчёта стекло меряет
+# контраст с цветом текста темы и, если мало, плотнеет (изморозь) и мягко темнеет / светлеет — ровно настолько,
+# чтобы текст читался (контраст ≥ READ_CONTRAST у 90% места под текстом). Где и так читается — не трогает.
+READ_CONTRAST = 3.5
+_FG_LUM = {True: 0.92, False: 0.0123}  # яркость текста темы: #f5f6fb / #1b1c22
+
+
+def _lin(v):
+    return v * v * (0.55 + 0.45 * v)  # ≈ (v)^2.2 без степени — быстро
+
+
+def _lum(rgb):
+    lin = _lin(rgb)
+    return lin[..., 0] * 0.2126 + lin[..., 1] * 0.7152 + lin[..., 2] * 0.0722
+
+
+def _readable(rgba, dark, under=None):
+    """rgba (h, w, 4) uint8 — стекло; under — уменьшенный снимок того, что под ним (RGB, с полем PAD) или None.
+    Меняет rgba на месте, если тексту не хватает контраста."""
+    h, w = rgba.shape[:2]
+    ys = np.arange(int(h * 0.12), int(h * 0.88), 6)  # каждые 6 px — стекло размыто, этого хватает
+    xs = np.arange(int(w * 0.06), int(w * 0.94), 6)
+    if len(ys) == 0 or len(xs) == 0:
+        return
+    s = rgba[ys[:, None], xs[None, :]].astype(np.float32) / 255
+    c, a = s[..., :3], s[..., 3:4]
+    amax = float(a.max())
+    if amax < 0.02:
+        return
+    if under is not None and amax < 0.98:
+        uh, uw = under.shape[:2]
+        uy = np.clip(((ys + PAD) * uh) // (h + 2 * PAD), 0, uh - 1)
+        ux = np.clip(((xs + PAD) * uw) // (w + 2 * PAD), 0, uw - 1)
+        b = under[uy[:, None], ux[None, :]].astype(np.float32) / 255
+    else:
+        b = c  # сплошное стекло (или фон неизвестен) — видно только само стекло
+    fg = _FG_LUM[dark]
+    # нужная яркость стекла: тёмная тема — не ярче limit, светлая — не темнее
+    limit = (fg + 0.05) / READ_CONTRAST - 0.05 if dark else READ_CONTRAST * (fg + 0.05) - 0.05
+    q = 90 if dark else 10
+    lb = _lum(b)
+
+    def bad(k_alpha, t):
+        cc = c + ((0.05 if dark else 0.97) - c) * t
+        aa = np.minimum(1.0, a * k_alpha)[..., 0]
+        val = float(np.percentile(_lum(cc) * aa + lb * (1 - aa), q))
+        return val > limit if dark else val < limit
+
+    if not bad(1.0, 0.0):
+        return
+    k_alpha = 1.0
+    if amax < 0.98:  # изморозь: сперва плотнее (фон просвечивает меньше), цвет — как был
+        lo, hi = 1.0, 1.0 / amax
+        if bad(hi, 0.0):
+            k_alpha = hi
+        else:
+            for _ in range(5):
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if bad(mid, 0.0) else (lo, mid)
+            k_alpha = hi
+    t = 0.0
+    if bad(k_alpha, 0.0):  # и сплошного не хватает — темнее (светлее)
+        lo, hi = 0.0, 1.0
+        for _ in range(5):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if bad(k_alpha, mid) else (lo, mid)
+        t = hi
+    v = np.arange(256, dtype=np.float32)  # таблицы на 256 значений — быстрее, чем считать каждый пиксель
+    if t > 0:
+        target = 13 if dark else 247
+        lut = np.clip(v + (target - v) * t, 0, 255).astype(np.uint8)
+        rgba[..., :3] = lut[rgba[..., :3]]
+    if k_alpha > 1.0:
+        lut = np.clip(v * k_alpha, 0, 255).astype(np.uint8)
+        rgba[..., 3] = lut[rgba[..., 3]]
+
+
 def _render_rust(src, w, h, radius, theme, fill, blur_r, haze, prev):
     band, taps, light, alpha, Wb, Hb = _geometry(w, h, radius)
     Ws, Hs = Wb // BLUR_SCALE, Hb // BLUR_SCALE
     small = src if src.shape[:2] == (Hs, Ws) else _resize(src, Ws, Hs)
-    blurred, lum = _rust.blur_lum(small, BLUR if blur_r is None else max(0, min(10, int(blur_r))))
+    blurred, lum = _blur_frac(_rust.blur_lum, small, blur_radius(blur_r))
+    blurred = np.ascontiguousarray(blurred, dtype=np.float32)
     dark = theme_for(lum, prev) if theme == "auto" else theme == "dark"
     toned = _rust.tone(blurred, dark, float(haze_amount(haze, dark)), float(juice(haze)))
     big = _resize(toned, Wb, Hb)
     m, add = skins.tint_params(w, h)
     rgba = _rust.finish(big, w, h, PAD, band, taps[0], taps[1], taps[2], light[dark], alpha.ravel(),
                         None if fill is None else float(fill), m, None if add is None else add.ravel())
+    rgba = np.ascontiguousarray(rgba)
+    _readable(rgba, dark, small)
     return to_image(rgba), dark
 
 
@@ -717,7 +909,8 @@ def render(src, w, h, radius, theme="auto", fill=None, blur_r=None, haze=None, p
     Ws, Hs = Wb // BLUR_SCALE, Hb // BLUR_SCALE
     # из capture_many снимок приходит уже уменьшенным (small_size); из обоев и превью — полным
     small = src if src.shape[:2] == (Hs, Ws) else _resize(src, Ws, Hs)
-    small = blur(small.astype(np.float32) / 255, BLUR if blur_r is None else max(0, min(10, int(blur_r))))
+    under = small  # что под стеклом (до размытия) — для страховки читаемости
+    small, _ = _blur_frac(lambda s, r: (blur(s, r), 0.0), small.astype(np.float32) / 255, blur_radius(blur_r))
 
     lum = float((small[..., 0] * 0.3 + small[..., 1] * 0.59 + small[..., 2] * 0.11).mean())
     dark = theme_for(lum, prev) if theme == "auto" else theme == "dark"
@@ -748,6 +941,7 @@ def render(src, w, h, radius, theme="auto", fill=None, blur_r=None, haze=None, p
     rgba = np.empty((h, w, 4), np.uint8)
     rgba[..., :3] = np.clip(rgb, 0, 255).reshape(h, w, 3)
     rgba[..., 3] = alpha if fill is None else (alpha.astype(np.float32) * fill / 100).astype(np.uint8)
+    _readable(rgba, dark, under)
     return to_image(rgba), dark
 
 
@@ -999,8 +1193,10 @@ class Pin:
         self._free_bitmap()
 
 
+@lru_cache(maxsize=48)
 def render_shadow(w, h, radius, margin, dark):
-    """Мягкая тень под карточкой (картинка размером с окно)."""
+    """Мягкая тень под карточкой (картинка размером с окно). Зависит только от размера и темы — одна на всех
+    одинаковых виджетов и их копии в каталоге (считалась каждый раз заново, 5–60 мс)."""
     W, H = w + 2 * margin, h + 2 * margin
     sdf = rounded_sdf(W, H, radius, oy=6) + margin + 2
     a = blur(np.clip(0.5 - sdf, 0, 1)[..., None], 5)[..., 0]
@@ -1019,3 +1215,45 @@ THEMES = {
                cardline="rgba(255,255,255,38)", bubble="rgba(255,255,255,30)",
                glow=QColor(255, 255, 255, 30)),
 }
+
+
+_SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+
+def open_windows():
+    """Где лежат открытые окна других программ (физ. пиксели, видимая часть без невидимой рамки): по ним видно,
+    закрыт ли виджет хоть чем-то. Свои окна, свёрнутые, спрятанные системой (cloaked: фоновые приложения
+    Windows), служебные (рабочий стол, панель задач) и окна-инструменты (без кнопки на панели задач —
+    подсказки, остров, всплывашки) не считаем."""
+    own = os.getpid()
+    out = []
+    cls = ctypes.create_unicode_buffer(64)
+    pid = wt.DWORD()
+    cloaked = ctypes.c_int()
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def each(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == own:
+            return True
+        if user32.GetWindowLongW(hwnd, -20) & 0x80:  # WS_EX_TOOLWINDOW
+            return True
+        if _dwm.DwmGetWindowAttribute(wt.HWND(hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 \
+                and cloaked.value:
+            return True
+        user32.GetClassNameW(hwnd, cls, 64)
+        if cls.value in _SKIP_CLASSES:
+            return True
+        r = cover_rect(hwnd)
+        if r and r[2] - r[0] > 4 and r[3] - r[1] > 4:
+            out.append(r)
+        return True
+    user32.EnumWindows(each, 0)
+    return out
+
+
+def overlaps(a, b):
+    """Пересекаются ли два прямоугольника (l, t, r, b)."""
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]

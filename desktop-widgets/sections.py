@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QAbstractButton, QFrame, QGraphicsOpacityEffect, 
 
 import skins
 import theme_editor
-from core import ROOT, activity, config, set_custom, set_glow_size, set_skin
+from core import ROOT, GlassFrame, activity, config, set_custom, set_glow_size, set_skin
 from lang import LANGS, tr
 
 
@@ -147,7 +147,7 @@ LOOK_DEFAULT = {"acrylic": True, "blur": 6, "haze": 50, "fill": 62, "theme": "da
 
 def section_card(title, sub=None):
     """Карточка раздела: заголовок, подпись и сетка «название — переключатель»."""
-    card = QFrame(objectName="card")
+    card = GlassFrame(objectName="card")
     lay = QVBoxLayout(card)
     lay.setContentsMargins(20, 16, 20, 18)
     lay.setSpacing(10)
@@ -210,6 +210,13 @@ class IslandPage(QWidget):
         self.lang.changed.connect(lambda name: self.put("lang", None if name == "auto" else name))
         row = self.add_row(grid, row, tr("Язык"), self.lang,
                            tr("Авто — как у виджетов. Остров меняет язык перезапуском (пара секунд)."))
+        self.streams = Switch()
+        self.streams.toggled.connect(lambda on: self.put("on_streams", bool(on)))
+        row = self.add_row(grid, row, tr("Видно в стримах"), self.streams,
+                           tr("Обычно остров прячется от снимков экрана — так живой акрил видит, что под ним;\n"
+                              "при PrtSc и Win+Shift+S он показывается сам.\n"
+                              "Включи, чтобы остров было видно в демонстрации экрана Discord, OBS и записи экрана.\n"
+                              "Тогда стекло берётся из окна под островом (обновляется чуть реже)."))
         lay.addWidget(card)
 
         # ---- стекло
@@ -368,6 +375,7 @@ class IslandPage(QWidget):
                 self.font.setValue(fs)
             self.font_value.setText(f"{fs}%")
             self.lang.set_quiet(data.get("lang") or "auto")
+            self.streams.set_quiet(bool(data.get("on_streams", False)))
             self.follow.set_quiet(follow)
             self.acrylic.set_quiet(bool(look["acrylic"]))
             for key, (slider, value, unit) in self.sliders.items():
@@ -597,6 +605,8 @@ class WeatherPage(QWidget):
         while self.results.count():
             w = self.results.takeAt(0).widget()
             if w:
+                w.hide()  # сразу, а не на следующем витке: старые результаты не мигают под новыми
+                w.setParent(None)
                 w.deleteLater()
 
     def show_found(self, places):
@@ -749,10 +759,9 @@ class ThemeCard(QAbstractButton):
                 p.fillPath(path, c)
         if custom:
             p.fillPath(path, skins.qt_gradient(spec["fill"], box, skins.FILL_MAX))
-        sheen = QLinearGradient(box.topLeft(), box.bottomLeft())
-        sheen.setColorAt(0, QColor(255, 255, 255, 22))
-        sheen.setColorAt(0.4, QColor(255, 255, 255, 0))
-        p.fillPath(path, sheen)
+        # объём стекла, как у настоящих виджетов (ColorOS 17): свет у края, ярче в углах по диагонали.
+        # Блика сверху больше нет — его убрали и у виджетов
+        skins.bevel(p, path, box, dark, 0.7)
         if custom:
             rg = skins.qt_gradient(spec["rim"], box)
         else:
@@ -783,6 +792,9 @@ class ThemeCard(QAbstractButton):
         p.setPen(Qt.NoPen)
         p.setBrush(acc)
         p.drawRoundedRect(pill, 13, 13)
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(pill, 13, 13)
+        skins.bevel(p, pill_path, pill, dark, 0.35)  # кнопка — тоже с кромкой, как кнопки виджетов
         f = QFont("Segoe UI Semibold")
         f.setPixelSize(12)
         p.setFont(f)
@@ -828,7 +840,7 @@ class ThemesPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
-        card = QFrame(objectName="card")
+        card = GlassFrame(objectName="card")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 18)
         box.setSpacing(10)
@@ -922,7 +934,7 @@ class ThemesPage(QWidget):
 
 def _lang_en():
     import lang
-    return lang.LANG == "en"
+    return lang.LANG != "ru"  # у модов только русский и английский
 
 
 def _esc(s):
@@ -1011,7 +1023,7 @@ class BuiltinModRow(QFrame):
     """Встроенный мод (уже внутри программы, ставить не надо): значок, название, автор, описание, переключатель.
     Включается сразу, без перезапуска. Сейчас такой один — «Желе» (jelly.py)."""
 
-    def __init__(self, Switch, mod):
+    def __init__(self, Switch, mod, Segmented=None):
         super().__init__()
         import icons
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -1045,11 +1057,40 @@ class BuiltinModRow(QFrame):
         note.setStyleSheet(f"font-size: 12px; color: {skins.ACCENT.name()};")
         text.addWidget(note)
         lay.addLayout(text, 1)
+        if Segmented is not None and getattr(mod, "VERSIONS", None):  # у мода несколько версий — выбор
+            ver = Segmented(list(mod.VERSIONS), mod.engine())
+            ver.setToolTip(tr(mod.VERSIONS_TIP))
+            ver.changed.connect(mod.set_engine)
+            lay.addWidget(ver, alignment=Qt.AlignVCenter)
+            lay.addSpacing(6)
         sw = Switch()
         sw.setToolTip(tr("Включить или выключить мод"))
         sw.set_quiet(mod.enabled())
+        # держим mod у себя: у Блокбаста это временный _BuiltinEntry, и без ссылки Python его удалял —
+        # подписка пропадала, тумблер щёлкал вхолостую, мод не выключался (тестер Диар, 27.11.2026)
+        self.mod = mod
         sw.toggled.connect(mod.set_enabled)
         lay.addWidget(sw, alignment=Qt.AlignVCenter)
+
+
+class _BuiltinEntry:
+    """Мод из bundled_mods/ в виде, который понимает BuiltinModRow (как модуль jelly)."""
+
+    def __init__(self, page, mid, e):
+        import icons
+        self.page, self.ID = page, mid
+        self.NAME, self.NAME_EN = e["name"], e["name_en"] or e["name"]
+        self.DESCRIPTION, self.DESCRIPTION_EN = e["description"], e["description_en"] or e["description"]
+        self.AUTHOR, self.AUTHOR_URL = e["author"], e["author_url"]
+        if e["tile"]:
+            icons.TILES[f"mod_{mid}"] = tuple(e["tile"])
+
+    def enabled(self):
+        import mods
+        return mods.is_enabled(self.ID)
+
+    def set_enabled(self, on):
+        self.page.enable(self.ID, bool(on))
 
 
 class ModsPage(QWidget):
@@ -1058,16 +1099,17 @@ class ModsPage(QWidget):
     got_index = Signal(object)
     installed_one = Signal(object)
 
-    def __init__(self, Switch, PillButton, on_change):
+    def __init__(self, Switch, PillButton, on_change, Segmented=None):
         super().__init__()
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.Switch, self.PillButton, self.on_change = Switch, PillButton, on_change
+        self.Segmented = Segmented  # выбор версии у встроенного мода (желе 0.1 / 0.2)
         self.online = None   # список с GitHub (None — ещё не загружали)
         self.busy = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
-        card = QFrame(objectName="card")
+        card = GlassFrame(objectName="card")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 18)
         box.setSpacing(10)
@@ -1098,16 +1140,23 @@ class ModsPage(QWidget):
         lay.addWidget(card)
         # встроенные моды — уже в программе, только включить
         import jelly
-        built = QFrame(objectName="card")
+        built = GlassFrame(objectName="card")
         bl = QVBoxLayout(built)
         bl.setContentsMargins(20, 14, 20, 12)
         bl.setSpacing(0)
         bh = QLabel(tr("Встроенные моды"))
         bh.setStyleSheet("font-size: 15px; font-weight: 600; padding-bottom: 4px;")
         bl.addWidget(bh)
-        bl.addWidget(BuiltinModRow(Switch, jelly))
+        bl.addWidget(BuiltinModRow(Switch, jelly, self.Segmented))
+        import mods
+        for mid, e in mods.builtin().items():  # моды, которые идут внутри программы (Блокбаст)
+            line = QFrame()
+            line.setFixedHeight(1)
+            line.setStyleSheet("background: rgba(128,128,128,40);")
+            bl.addWidget(line)
+            bl.addWidget(BuiltinModRow(Switch, _BuiltinEntry(self, mid, e)))
         lay.addWidget(built)
-        self.list_card = QFrame(objectName="card")
+        self.list_card = GlassFrame(objectName="card")
         self.list = QVBoxLayout(self.list_card)
         self.list.setContentsMargins(20, 10, 20, 12)
         self.list.setSpacing(0)
@@ -1233,7 +1282,8 @@ class ModsPage(QWidget):
                 w.setParent(None)
                 w.deleteLater()
         have = mods.installed()
-        online = {e["id"]: e for e in (self.online or [])}
+        inside = mods.builtin()  # встроенные — в своей карточке выше, в списке их нет
+        online = {e["id"]: e for e in (self.online or []) if e["id"] not in inside}
         ids = list(online) + [m for m in have if m not in online]
         if not ids:
             empty = QLabel(tr("Пока пусто.") if self.online is not None else tr("Загружаю…"), objectName="dim")

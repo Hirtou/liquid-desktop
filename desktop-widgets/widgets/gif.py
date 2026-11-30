@@ -127,8 +127,14 @@ class GifWidget(DesktopWidget):
         n = len(files)
         if not n:
             return tr("Гифки не выбраны")
-        if LANG == "en":
+        if LANG in ("en", "es"):
             return f"{n} GIF" + ("" if n == 1 else "s")
+        if LANG == "uk":
+            if n % 10 == 1 and n % 100 != 11:
+                return f"{n} гіфка"
+            if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+                return f"{n} гіфки"
+            return f"{n} гіфок"
         if n % 10 == 1 and n % 100 != 11:
             word = "гифка"
         elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:

@@ -340,6 +340,10 @@ def tint_params(w, h):
         key = (w, h, "custom", repr(g))
         hit = _grad_cache.get(key)
         if hit is None:
+            # заливку своей темы поменяли (в редакторе — на каждое движение ползунка): прежние градиенты не нужны,
+            # иначе копились до 64 штук по ~0.7 МБ
+            for old in [k_ for k_ in _grad_cache if len(k_) == 4 and k_[2] == "custom" and k_[3] != key[3]]:
+                del _grad_cache[old]
             arr = gradient_array(g, w, h)
             # непрозрачность 100% — самый сильный оттенок, но стекло всё равно просвечивает (FILL_MAX): со
             # сплошной заливкой акрил пропадал — карточки становились плоскими цветными плашками
@@ -414,6 +418,68 @@ def rim_pen(rect, dark):
         c.setAlpha(min(255, int(base * a)))
         g.setColorAt(at, c)
     return g, width
+
+
+_BEVEL_CACHE = {}
+
+
+def bevel(p, path, rect, dark, scale=1.0, cache=True):
+    """Объём стекла, как у ColorOS 17 (шторка, экран блокировки): у края изнутри — мягкий свет, ярче
+    в левом верхнем и правом нижнем углу, тише посередине сторон; середина ровная. Подходит для любой
+    формы (карточка, капсула острова, кнопка): обводки формы с убывающей шириной, обрезанные по ней.
+    scale — для мелочи (кнопки, переключатели) полоса света уже.
+    От стекла кромка не зависит — рисуется один раз в картинку на форму/размер/тему и дальше копируется
+    (26.11.2026: шесть обводок с градиентом на каждое новое стекло съедали ~1.2 мс на виджет за кадр).
+    cache=False — для форм, которые меняются каждый кадр (капсула острова в анимации)."""
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import QImage, QPainter
+    if not cache:
+        _bevel_draw(p, path, rect, dark, scale)
+        return
+    res = p.device().devicePixelRatioF() * p.transform().m11()
+    local = path.translated(-rect.topLeft())
+    shape = tuple((round(e.x, 1), round(e.y, 1)) for e in (local.elementAt(i) for i in range(local.elementCount())))
+    # без version: кромка от темы оформления не зависит (только форма, тёмная/светлая и масштаб). С version каждая
+    # смена темы (а в редакторе своей темы — каждое движение ползунка) копила новые картинки — до 400 штук,
+    # сотни МБ памяти (долгий прогон 27.11.2026)
+    key = (shape, bool(dark), round(scale, 3), round(res, 3))
+    img = _BEVEL_CACHE.get(key)
+    if img is None:
+        w, h = max(1, int(rect.width() * res + 2)), max(1, int(rect.height() * res + 2))
+        img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        q = QPainter(img)
+        q.setRenderHint(QPainter.Antialiasing)
+        q.scale(res, res)
+        _bevel_draw(q, local, QRectF(0, 0, rect.width(), rect.height()), dark, scale)
+        q.end()
+        if len(_BEVEL_CACHE) > 160:  # форм немного: карточки виджетов, кнопки, капсулы
+            _BEVEL_CACHE.clear()
+        _BEVEL_CACHE[key] = img
+    p.save()
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    p.drawImage(QRectF(rect.x(), rect.y(), img.width() / res, img.height() / res), img)
+    p.restore()
+
+
+def _bevel_draw(p, path, rect, dark, scale):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QLinearGradient, QPen
+    p.save()
+    p.setClipPath(path)
+    p.setBrush(Qt.NoBrush)
+    k = 0.6 if dark else 1.0
+    # ширина обводки (наполовину внутри формы) и прибавка яркости: у края всё складывается — ярко,
+    # дальше внутрь остаются только широкие слабые обводки — свет гаснет
+    for width, a in ((17, 6), (13, 7), (9.5, 13), (6.5, 22), (3.8, 38), (1.8, 64)):
+        g = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        g.setColorAt(0, QColor(255, 255, 255, int(a * k)))
+        g.setColorAt(0.4, QColor(255, 255, 255, int(a * k * 0.2)))
+        g.setColorAt(0.6, QColor(255, 255, 255, int(a * k * 0.2)))
+        g.setColorAt(1, QColor(255, 255, 255, int(a * k * 0.75)))
+        p.setPen(QPen(g, width * scale))
+        p.drawPath(path)
+    p.restore()
 
 
 def glow_colors(skin=None):

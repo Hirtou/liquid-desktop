@@ -10,8 +10,8 @@
 [Setup]
 AppId={{8F3B2C61-4E0A-4B7D-9A55-6C1E2D7F4A10}
 AppName=Liquid Desktop
-AppVersion=0.4.4 alpha ({#Build})
-AppVerName=Liquid Desktop 0.4.4 alpha
+AppVersion=0.5.0 beta ({#Build})
+AppVerName=Liquid Desktop 0.5.0 beta
 AppPublisher=Hirtou
 AppPublisherURL=https://github.com/Hirtou/liquid-desktop
 AppCopyright=(c) 2026 Hirtou - https://github.com/Hirtou
@@ -116,11 +116,22 @@ begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', Name);
 end;
 
+// задача Планировщика «при входе» (виджеты создают её сами, 0.5.0) — тоже только своя
+procedure DropTask;
+var
+  Code: Integer;
+begin
+  Exec('powershell.exe', '-NoProfile -Command "$t = Get-ScheduledTask -TaskName ''LiquidDesktop Widgets'' -ErrorAction SilentlyContinue; ' +
+       'if ($t -and ($t.Actions | Where-Object { $_.Arguments -like ''*' + ExpandConstant('{app}') + '\*'' })) ' +
+       '{ Unregister-ScheduledTask -TaskName ''LiquidDesktop Widgets'' -Confirm:$false }"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
     DropRun('DesktopWidgets');
     DropRun('DynamicIsland');
+    DropTask;
   end;
 end;

@@ -43,6 +43,47 @@ P = {
 }
 
 
+# второй движок — физика автора (обновление 26.11.2026): вся карточка гнётся одним преобразованием
+# (у каждой стороны свой перекос), без сетки — кадр это одна картинка с трансформацией.
+# app.jelly_engine: "mesh" — сетка с бугром (как было), "affine" — движок автора
+A = {
+    "pull": 5.0, "tilt": 4.0, "near": 26.0, "press": 0.05, "stretch": 20.0,
+    "k": 250.0, "c": 18.0, "press_k": 260.0, "press_c": 15.0, "pull_k": 190.0, "pull_c": 12.5,
+}
+
+
+SS = 2  # во сколько раз снимок виджета для кадров желе крупнее экрана (см. jelly_snapshot)
+
+# версии на выбор во вкладке «Моды» (карточка «Желе»): имя движка, подпись
+VERSIONS = (("mesh", "0.1"), ("affine", "0.2"))
+VERSIONS_TIP = ("Версия желе.\n"
+                "0.1 — край выпирает бугром прямо к курсору; заметнее, но тяжелее для процессора.\n"
+                "0.2 — обновление автора: вся карточка мягко тянется и перекашивается; в 2–3 раза легче и плавнее.")
+
+
+def engine():
+    import core
+    return "affine" if core.config.section("app").get("jelly_engine") == "affine" else "mesh"
+
+
+def set_engine(name):
+    """Сменить версию сразу, без перезапуска: у всех виджетов изгиб сбрасывается и считается заново."""
+    import core
+    from PySide6.QtWidgets import QApplication as _A
+    core.config.section("app")["jelly_engine"] = "affine" if name == "affine" else "mesh"
+    core.config.save()
+    for w in _A.topLevelWidgets():
+        if not hasattr(w, "_jelly_timer"):
+            continue
+        w._jelly_xf = None
+        w._jelly_mesh = None
+        w._jelly_pix = None
+        w._ja_key = None
+        w._ja_busy = False
+        w._jelly_hold_kids(False)
+        w.update()
+
+
 def enabled():
     import core  # здесь, а не вверху: core сам импортирует этот модуль
     return bool(core.config.section("app").get("jelly", True))
@@ -82,6 +123,11 @@ class JellyMixin:
         self._jelly_last_pos = None
         self._grab = None
         self._jelly_cur, self._jelly_cur_at = None, 0.0  # где курсор был и когда последний раз двигался
+        self._ja = {s: [0.0, 0.0, 0.0, 0.0] for s in "rlbt"}  # движок автора: [выпор, скорость, перекос, скорость]
+        self._ja_press = [0.0, 0.0]
+        self._ja_pull = [0.0, 0.0, 0.0, 0.0]                    # отставание x, y и их скорости
+        self._ja_key = None
+        self._ja_busy = False
         self._jelly_timer = QTimer(self, interval=16, timeout=self._jelly_tick)
         self._jelly_timer.setTimerType(Qt.PreciseTimer)
 
@@ -129,7 +175,11 @@ class JellyMixin:
         if self._drag is None or not self.jelly_on():
             self._jelly_last_pos = None
             return
-        if self._jelly_last_pos is not None:
+        if self._jelly_last_pos is not None and engine() == "affine":
+            d = pos - self._jelly_last_pos
+            self._ja_pull[0] -= d.x()
+            self._ja_pull[1] -= d.y()
+        elif self._jelly_last_pos is not None:
             d = pos - self._jelly_last_pos
             lim = P["lag_max"] * self.scale()
             for st, dd in ((self._jlag[0], d.x()), (self._jlag[1], d.y())):
@@ -143,7 +193,9 @@ class JellyMixin:
     def jelly_snapshot(self):
         """Картинка виджета для кадров с изгибом. Снимается в таймере желе, а не во время перерисовки окна:
         render() того же окна внутри его перерисовки ломает рисование («Painter not active»)."""
-        dpr = self.devicePixelRatioF()
+        # снимок крупнее экрана (×SS): кадр желе — снимок с перекосом, и при пересчёте на ×1 буквы мылились;
+        # из ×2 каждая точка кадра собирается из 2×2 — текст остаётся чётким
+        dpr = self.devicePixelRatioF() * (SS if self.devicePixelRatioF() < 2 else 1)
         pix = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
         pix.setDevicePixelRatio(dpr)
         pix.fill(Qt.transparent)
@@ -162,6 +214,17 @@ class JellyMixin:
 
     def jelly_paint(self, painter=None):
         """Перерисовка окна, пока карточка пружинит: картинку — кусочками на изогнутую сетку. -> True, если нарисовали."""
+        if isinstance(self._jelly_xf, QTransform) and not self._jelly_painting and self._jelly_pix is not None:
+            p = painter or QPainter(self)
+            if not p.isActive():
+                return False
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.setTransform(self._jelly_xf)
+            p.drawPixmap(0, 0, self._jelly_pix)
+            p.resetTransform()
+            if painter is None:
+                p.end()
+            return True
         if self._jelly_xf is None or self._jelly_painting or self._jelly_pix is None or self._jelly_mesh is None:
             return False
         p = painter or QPainter(self)
@@ -329,6 +392,8 @@ class JellyMixin:
         return xs, ys, disp
 
     def _jelly_tick(self):
+        if engine() == "affine":
+            return self._jelly_tick_affine()
         now = time.monotonic()
         dt = min(max(now - self._jelly_at, 0.001), 1 / 20)
         self._jelly_at = now
@@ -369,3 +434,129 @@ class JellyMixin:
                 self._jelly_timer.stop()
             elif self._jelly_timer.interval() != 60:
                 self._jelly_timer.setInterval(60)  # курсор над виджетом, но не у края — следить реже
+
+    # ---------- движок автора (affine)
+
+    def _jelly_tick_affine(self):
+        """Физика автора желе (обновление 26.11.2026), встроенная в наш виджет: стороны карточки тянутся к курсору
+        перекосом всей карточки, нажатие — сжатие к пальцу, перетаскивание — растяжение и покачивание."""
+        from core import SHADOW
+        now = time.monotonic()
+        dt = min(max(now - self._jelly_at, 0.001), 1 / 20)
+        self._jelly_at = now
+        k = self.scale()
+        c = QRectF(self.card())
+        c = QRectF(c.x() * k, c.y() * k, c.width() * k, c.height() * k)
+        pos = QPointF(self.mapFromGlobal(QCursor.pos()))
+        held = bool(QApplication.mouseButtons() & Qt.LeftButton)
+        on = self.jelly_on() and self.isVisible()
+        pr, pl = self._ja_press, self._ja_pull
+        key = (pos.x(), pos.y(), self._drag is None, on, k)
+        if key == self._ja_key and not self._ja_busy and not (pr[0] or pr[1] or any(pl)):
+            if not self.rect().contains(pos.toPoint()):
+                self._jelly_timer.stop()
+            return
+        self._ja_key = key
+        live = on and (self._drag is None or not held)
+        cx, cy, hw, hh = c.center().x(), c.center().y(), c.width() / 2, c.height() / 2
+        near = A["near"] * k
+
+        def prox(d):
+            t = 1 - d / near if d >= 0 else 1 + d / near
+            t = min(max(t, 0.0), 1.0)
+            return t * t * (3 - 2 * t)
+
+        def along(e, half):
+            return min(max(1 - max(0.0, abs(e) - half) / near, 0.0), 1.0)
+
+        sides = {
+            "r": ((1, 0), (0, 1), hw, hh, pos.x() - c.right(), pos.y() - cy),
+            "l": ((-1, 0), (0, 1), hw, hh, c.left() - pos.x(), pos.y() - cy),
+            "b": ((0, 1), (1, 0), hh, hw, pos.y() - c.bottom(), pos.x() - cx),
+            "t": ((0, -1), (1, 0), hh, hw, c.top() - pos.y(), pos.x() - cx),
+        }
+        targets = {}
+        for s, (n, t, hn, ht, d, e) in sides.items():
+            w = prox(d) * along(e, ht) if live else 0.0
+            targets[s] = (A["pull"] * k * w, A["tilt"] * k * w * min(max(e / ht, -1.0), 1.0) if ht else 0.0)
+        press_target = A["press"] if on and self._drag is not None and held else 0.0
+        if not self._ja_busy and press_target == 0.0 and not any(v != (0.0, 0.0) for v in targets.values()) \
+                and not (pr[0] or pr[1] or any(pl)):
+            if not self.rect().contains(pos.toPoint()) and self._drag is None:
+                self._jelly_timer.stop()
+            return
+        steps = min(4, max(1, math.ceil(dt / 0.009)))
+        h = dt / steps
+        for _ in range(steps):
+            for s, (ta, tb) in targets.items():
+                st = self._ja[s]
+                for i, target in ((0, ta), (2, tb)):
+                    st[i + 1] += (A["k"] * (target - st[i]) - A["c"] * st[i + 1]) * h
+                    st[i] += st[i + 1] * h
+            pr[1] += (A["press_k"] * (press_target - pr[0]) - A["press_c"] * pr[1]) * h
+            pr[0] += pr[1] * h
+            for i in (0, 1):
+                pl[2 + i] += (A["pull_k"] * -pl[i] - A["pull_c"] * pl[2 + i]) * h
+                pl[i] += pl[2 + i] * h
+        xf = QTransform()
+        moving = False
+        for s, (n, t, hn, ht, d, e) in sides.items():
+            st = self._ja[s]
+            a, b = st[0], st[2]
+            if abs(a) < 0.02 and abs(b) < 0.02 and abs(st[1]) < 0.05 and abs(st[3]) < 0.05 and targets[s] == (0.0, 0.0):
+                st[:] = [0.0, 0.0, 0.0, 0.0]
+                continue
+            moving = True
+            nx, ny = n
+            tx, ty = t
+            alpha = a * nx / (2 * hn) + b * tx / ht
+            beta = a * ny / (2 * hn) + b * ty / ht
+            gamma = a * (hn - nx * cx - ny * cy) / (2 * hn) - b * (tx * cx + ty * cy) / ht
+            xf = xf * QTransform(1 + nx * alpha, ny * alpha, nx * beta, 1 + ny * beta, nx * gamma, ny * gamma)
+        mag = math.hypot(pl[0], pl[1])
+        if abs(pr[0]) < 0.0005 and abs(pr[1]) < 0.02 and mag < 0.05 and math.hypot(pl[2], pl[3]) < 0.5 \
+                and press_target == 0.0:
+            pr[:] = [0.0, 0.0]
+            pl[:] = [0.0, 0.0, 0.0, 0.0]
+        else:
+            moving = True
+            g = self._grab if self._grab is not None else QPointF(cx, cy)
+            dxf = QTransform()
+            dxf.translate(g.x(), g.y())
+            p0 = max(-0.07, min(0.07, pr[0]))
+            dxf.scale(1 + p0 * 0.45, 1 - p0)
+            if mag > 0.05:
+                f = min(min(mag, A["stretch"] * k) / (130.0 * k), 0.12, 10.0 * k / max(c.width(), c.height(), 1.0))
+                ang = math.degrees(math.atan2(pl[1], pl[0]))
+                dxf.rotate(ang)
+                dxf.scale(1 + f, 1 / (1 + f))
+                dxf.rotate(-ang)
+                dxf.rotate(max(-2.2, min(2.2, pl[0] / k * 0.16)))
+            dxf.translate(-g.x(), -g.y())
+            xf = dxf * xf
+        if moving:  # не вылезать за поле тени вокруг карточки
+            r = xf.mapRect(c)
+            m = max(c.left() - r.left(), r.right() - c.right(), c.top() - r.top(), r.bottom() - c.bottom(), 0.0)
+            lim = (SHADOW - 4) * k
+            if m > lim:
+                t = lim / m
+                xf = QTransform(1 + (xf.m11() - 1) * t, xf.m12() * t, xf.m21() * t, 1 + (xf.m22() - 1) * t,
+                                xf.dx() * t, xf.dy() * t)
+        was = isinstance(self._jelly_xf, QTransform)
+        if moving and (self._jelly_pix is None or not was or now - self._jelly_snap_at > 0.04):
+            self._jelly_xf = None
+            self.jelly_snapshot()
+        if moving and not was:
+            self._jelly_hold_kids(True)
+        self._jelly_xf = xf if moving else None
+        if not moving:
+            self._jelly_pix = None
+            if was:
+                self._jelly_hold_kids(False)
+            if self._drag is None:
+                self._grab = None
+        if moving or self._ja_busy:
+            self.update()
+        self._ja_busy = moving
+        if not moving and not self.rect().contains(pos.toPoint()) and self._drag is None:
+            self._jelly_timer.stop()

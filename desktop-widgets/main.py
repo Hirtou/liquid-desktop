@@ -202,6 +202,7 @@ class TitleButton(QAbstractButton):
         super().__init__(cursor=Qt.PointingHandCursor)
         self.kind = kind
         self.label = text  # с надписью кнопка — капсула: значок слева, текст справа
+        self.active = False  # открыт её раздел (шестерёнка — «Настройки») — кнопка синяя
         f = QFont("Segoe UI")
         f.setPixelSize(13)
         self.setFont(f)
@@ -215,8 +216,17 @@ class TitleButton(QAbstractButton):
         hover = self.underMouse()
         p.setPen(QPen(QColor(255, 255, 255, 60 if dark else 170), 1))
         p.setBrush(QColor(255, 255, 255, (45 if hover else 25) if dark else (190 if hover else 130)))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 15.5, 15.5)
-        p.setPen(QPen(QColor("#f5f6fb" if dark else "#2a2c33"), 1.6, Qt.SolidLine, Qt.RoundCap))
+        if self.active:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(skins.ACCENT).lighter(112 if hover else 100))
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.drawRoundedRect(r, 15.5, 15.5)
+        if not self.active:
+            pill = QPainterPath()
+            pill.addRoundedRect(r, 15.5, 15.5)
+            skins.bevel(p, pill, r, dark, 0.45)
+        p.setPen(QPen(QColor("white" if self.active else "#f5f6fb" if dark else "#2a2c33"), 1.6, Qt.SolidLine,
+                      Qt.RoundCap))
         if self.label:
             p.drawText(QRectF(30, 0, self.width() - 38, 31), Qt.AlignVCenter | Qt.AlignLeft, self.label)
         c, s = QPointF(16, 16), 4.5
@@ -232,6 +242,19 @@ class TitleButton(QAbstractButton):
             for y, d in ((15, -1.2), (18, 0), (21, 1.2)):
                 p.drawLine(QPointF(12.2, y), QPointF(9.4, y + d))
                 p.drawLine(QPointF(19.8, y), QPointF(22.6, y + d))
+        elif self.kind == "gear":  # шестерёнка — «Настройки»: зубцы по кругу и кольцо внутри
+            p.setPen(QPen(p.pen().color(), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            gear = QPainterPath()
+            import math
+            teeth, r_out, r_in = 8, 8.2, 6.3
+            for i in range(teeth * 4):
+                a = (i / (teeth * 4)) * 2 * math.pi - math.pi / 2
+                r = r_out if i % 4 in (1, 2) else r_in
+                pt = QPointF(16 + r * math.cos(a), 16 + r * math.sin(a))
+                gear.moveTo(pt) if i == 0 else gear.lineTo(pt)
+            gear.closeSubpath()
+            p.drawPath(gear)
+            p.drawEllipse(c, 2.6, 2.6)
         elif self.kind == "heart":  # сердечко — «Поддержать автора»
             heart = QPainterPath()
             heart.moveTo(16, 22.6)
@@ -245,6 +268,56 @@ class TitleButton(QAbstractButton):
         else:
             p.drawLine(c + QPointF(-s, -s), c + QPointF(s, s))
             p.drawLine(c + QPointF(-s, s), c + QPointF(s, -s))
+
+
+class WarnChip(QWidget):
+    """Плашка-предупреждение: значок-треугольник и текст. Цвет свой, янтарный (strong — оранжево-красный):
+    тема оформления и своя тема его не перекрашивают — предупреждение должно выглядеть предупреждением."""
+
+    AMBER, HOT = QColor("#FFB020"), QColor("#FF6B3D")
+
+    def __init__(self, text):
+        super().__init__()
+        f = QFont("Segoe UI Semibold")
+        f.setPixelSize(12)
+        self.setFont(f)
+        self.strong = False
+        self.set_text(text)
+
+    def set_text(self, text, strong=False):
+        self.text, self.strong = text, strong
+        self.setFixedSize(int(QFontMetricsF(self.font()).horizontalAdvance(text)) + 44, 26)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        dark = bool(getattr(self.window(), "dark", True))
+        col = QColor(self.HOT if self.strong else self.AMBER)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        bg = QColor(col)
+        bg.setAlpha(46 if dark else 38)
+        edge = QColor(col)
+        edge.setAlpha(150)
+        p.setPen(QPen(edge, 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        # треугольник с восклицательным знаком
+        cx, cy = 16.0, r.center().y() + 0.5
+        tri = QPainterPath()
+        tri.moveTo(cx, cy - 6.5)
+        tri.lineTo(cx + 7, cy + 5.5)
+        tri.lineTo(cx - 7, cy + 5.5)
+        tri.closeSubpath()
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawPath(tri)
+        p.setPen(QPen(QColor("#1b1c22"), 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(cx, cy - 2.6), QPointF(cx, cy + 1.2))
+        p.drawPoint(QPointF(cx, cy + 3.6))
+        ink = col.lighter(125) if dark else col.darker(150)
+        p.setPen(ink)
+        p.drawText(QRectF(29, 0, self.width() - 34, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text)
 
 
 class PillButton(QAbstractButton):
@@ -276,6 +349,9 @@ class PillButton(QAbstractButton):
         p.setPen(QPen(QColor(255, 255, 255, 60 if dark else 170), 1))
         p.setBrush(QColor(255, 255, 255, (45 if hover else 25) if dark else (190 if hover else 130)))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        pill = QPainterPath()
+        pill.addRoundedRect(r, r.height() / 2, r.height() / 2)
+        skins.bevel(p, pill, r, dark, 0.45)
         color = QColor("#f5f6fb" if dark else "#2a2c33")
         if self.text() == "set":  # набор: четыре квадратика крестом (2 × 2), сколько в наборе — точкой-числом
             c, s, g = r.center(), 5.2, 2.2
@@ -342,6 +418,9 @@ class Segmented(QWidget):
         return next((i for i, (n, _) in enumerate(self.options) if n == name), 0)
 
     def move_to(self, name, animate=True):
+        if not any(n == name for n, _ in self.options):
+            self.update()  # капля прячется (см. paintEvent); вернётся с места, где была
+            return
         i = self.index(name)
         goal = [2 + i * self.cell, 2 + (i + 1) * self.cell]
         if not animate or not self.isVisible():
@@ -411,6 +490,9 @@ class Segmented(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 60 if dark else 170), 1))
         p.setBrush(QColor(255, 255, 255, 25 if dark else 130))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        pill = QPainterPath()
+        pill.addRoundedRect(r, r.height() / 2, r.height() / 2)
+        skins.bevel(p, pill, r, dark, 0.45)
         mouse = self.mapFromGlobal(QCursor.pos()) if self.underMouse() else None
         full_h = r.height() - 4
         cells = [QRectF(2 + i * self.cell, 2, self.cell, full_h) for i in range(len(self.options))]
@@ -419,6 +501,11 @@ class Segmented(QWidget):
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(255, 255, 255, 30 if dark else 120))
                 p.drawRoundedRect(cell, cell.height() / 2, cell.height() / 2)
+        if not any(n == self.current for n, _ in self.options):  # выбрано то, чего тут нет («Настройки»)
+            p.setPen(QColor("#f5f6fb" if dark else "#2a2c33"))
+            for cell, (_, text) in zip(cells, self.options):
+                p.drawText(cell, Qt.AlignCenter, text)
+            return
         # капля: вытянулась — сплющивается по высоте (объём сохраняется), чуть светлее в движении
         left, right = self.edges
         # у стенки капсулы капля не вылезает, а упирается и сжимается, как жидкость
@@ -447,7 +534,14 @@ class Segmented(QWidget):
 
 @lru_cache(maxsize=8)
 def _scene(w, h, dark):
-    """Фон превью: мягкий градиент с цветными пятнами (как обои), чтобы было видно стекло."""
+    """Фон превью: мягкий градиент с цветными пятнами (как обои), чтобы было видно стекло.
+    Считает Rust-модуль (liquid_glass.scene, ~4 мс вместо 70–150), без него — numpy ниже."""
+    rust = getattr(glass, "_rust", None)
+    if rust is not None and hasattr(rust, "scene"):
+        try:
+            return rust.scene(w, h, bool(dark))
+        except Exception as err:
+            applog.error("main._scene: Rust", err)
     y, x = np.mgrid[0:h, 0:w].astype(np.float32)
     u, v = x / w, y / h
     if dark:
@@ -527,7 +621,7 @@ class FlowGrid(QWidget):
 
 
 SHOTS = os.path.join(ROOT, "preview_cache")  # готовые снимки превью каталога (у каждого — свои, не публикуются)
-SHOT_AFTER = 6.0  # сколько секунд копия живёт до снимка: погода, музыка и нагрузка успевают подгрузиться
+SHOT_AFTER = 6.0 # сколько секунд копия живёт до снимка: погода, музыка и нагрузка успевают подгрузиться
 
 
 class Preview(QWidget):
@@ -840,7 +934,11 @@ class Card(QFrame):
             p.setRenderHint(QPainter.Antialiasing)
             p.setPen(QPen(css_color(th["cardline"]), 1))
             p.setBrush(css_color(th["cardhover" if hover else "card"]))
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 20, 20)
+            r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            p.drawRoundedRect(r, 20, 20)
+            path = QPainterPath()
+            path.addRoundedRect(r, 20, 20)
+            skins.bevel(p, path, r, dark, 0.8)
             p.end()
             self._bg = pix
         p = QPainter(self)
@@ -894,7 +992,7 @@ class Catalog(DesktopWidget):
         big, small = QFont("Segoe UI Semibold"), QFont("Segoe UI")
         big.setPixelSize(26)
         small.setPixelSize(12)
-        names = (tr("Виджеты"), tr("Остров"), tr("Погода"), tr("Темы"), tr("Моды"))
+        names = (tr("Виджеты"), tr("Остров"), tr("Погода"), tr("Темы"), tr("Моды"), tr("Настройки"))
         width = max([QFontMetricsF(big).horizontalAdvance(t) for t in names] +
                     [QFontMetricsF(small).horizontalAdvance(tr(t)) for t in self.SECTION_SUBS.values()])
         for w in (title, sub):
@@ -916,13 +1014,11 @@ class Catalog(DesktopWidget):
         head.addWidget(self.update_btn, alignment=Qt.AlignTop)
         head.addSpacing(8)
         self.title_label, self.sub_label = title, sub
-        # язык — в шапке: в нижней строке настроек ему не хватало места (окно расползалось вширь)
-        lang_tip = tr("Язык меняется перезапуском программы (пара секунд).")
-        self.lang = Segmented(list(LANGS), LANG)
-        self.lang.setToolTip(lang_tip)
-        self.lang.changed.connect(self.set_lang)
-        head.addWidget(self.lang, alignment=Qt.AlignTop)
-        head.addSpacing(8)
+        self.gear_btn = TitleButton("gear")
+        self.gear_btn.setToolTip(tr("Настройки") + "\n" + tr("Запуск с Windows, игровой режим, магнит, стекло всех виджетов"))
+        self.gear_btn.clicked.connect(lambda: self.show_section("settings"))
+        head.addWidget(self.gear_btn, alignment=Qt.AlignTop)
+        head.addSpacing(6)
         support_btn = TitleButton("heart", tr("Поддержать автора"))
         support_btn.setToolTip(tr("Поддержать автора") + "\n"
                                + tr("Откроет страницу проекта на Boosty. Программа бесплатная — это по желанию."))
@@ -981,129 +1077,185 @@ class Catalog(DesktopWidget):
         self.sort_bar.changed.connect(self.set_sort)
         sort_row.addWidget(self.sort_bar)
         sort_row.addStretch()
+        refresh_top = PillButton(tr("Обновить виджеты"))
+        refresh_top.setToolTip(tr("Виджеты съехали, пропали или зависли (например, после игры) — вернуть их\n"
+                                  "на свои места, показать и перерисовать стекло. Ничего не сбрасывается."))
+        refresh_top.clicked.connect(self.refresh_widgets)
+        sort_row.addWidget(refresh_top)
         page_lay.addLayout(sort_row)
         page_lay.addWidget(self.scroll)
 
-        # настройки приложения
-        bar = QFrame(objectName="card")
-        rows = QVBoxLayout(bar)
-        rows.setContentsMargins(16, 10, 10, 10)
-        rows.setSpacing(8)
-        row = QHBoxLayout()
-        row.setSpacing(12)
-        rows.addLayout(row)
-        glass_row = QHBoxLayout()  # вторая строка — стекло: заливка, размытие, замутнение
-        glass_row.setSpacing(12)
-        rows.addLayout(glass_row)
-        auto_label = QLabel(tr("Запускать с Windows"))
-        auto_label.setToolTip(tr("Виджеты сами запускаются при входе в Windows — тихо, значком в трее."))
-        row.addWidget(auto_label)
+        # настройки приложения — своя страница «Настройки» (шестерёнка в шапке), карточками, как в настройках
+        # телефона: раньше это была панель из двух плотных строк под каталогом — тесно и непонятно
+        settings = QWidget()
+        settings.setAttribute(Qt.WA_TranslucentBackground)
+        cols = QHBoxLayout(settings)
+        cols.setContentsMargins(0, 0, 6, 0)
+        cols.setSpacing(12)
+        left, right = QVBoxLayout(), QVBoxLayout()
+        left.setSpacing(12)
+        right.setSpacing(12)
+        cols.addLayout(left, 1)
+        cols.addLayout(right, 1)
+
+        def add(grid, r, text, control, tip, note, extra=None):
+            """Строка настройки: слева название и мелко короткое пояснение, справа переключатель;
+            полное пояснение — в подсказке при наведении."""
+            box = QVBoxLayout()
+            box.setSpacing(1)
+            label = QLabel(text)
+            label.setToolTip(tip)
+            box.addWidget(label)
+            note = QLabel(note, objectName="dim", wordWrap=True)
+            note.setStyleSheet("font-size: 11px;")
+            note.setToolTip(tip)
+            box.addWidget(note)
+            control.setToolTip(tip)
+            grid.addLayout(box, r, 0)
+            grid.addWidget(control, r, 1, Qt.AlignRight | Qt.AlignVCenter)
+            if extra is not None:
+                grid.addWidget(extra, r, 2, Qt.AlignRight | Qt.AlignVCenter)
+            return r + 1
+
+        def card(title, sub=None):
+            c, g = sections.section_card(title, sub)
+            g.setColumnStretch(0, 1)
+            g.setColumnStretch(3, 0)
+            return c, g
+
+        app = config.section("app")
+        # ---- запуск и работа
+        box, grid = card(tr("Запуск и работа"))
+        r = 0
         self.autostart = Switch()
-        self.autostart.setToolTip(auto_label.toolTip())
         self.autostart.set_quiet(autostart_enabled())
         self.autostart.toggled.connect(set_autostart)
-        row.addWidget(self.autostart)
-        row.addSpacing(10)
-        shots = QLabel(tr("Видно на скриншотах всегда"))
-        shots.setToolTip(tr("Обычно виджеты сами показываются при PrtSc и Win+Shift+S.\n"
-                         "Включи, если снимаешь кнопкой в «Ножницах», OBS или записью экрана —\n"
-                         "тогда стекло берётся из обоев, а не живое."))
-        row.addWidget(shots)
-        self.on_shots = Switch()
-        self.on_shots.setToolTip(shots.toolTip())
-        self.on_shots.set_quiet(bool(config.section("app").get("on_screenshots")))
-        self.on_shots.toggled.connect(self.set_on_screenshots)
-        row.addWidget(self.on_shots)
-        row.addSpacing(10)
+        r = add(grid, r, tr("Запускать с Windows"), self.autostart,
+                tr("Виджеты сами запускаются при входе в Windows — тихо, значком в трее."),
+                tr("Тихо, значком в трее"))
         game_tip = tr("Пока открыта игра или видео на весь экран, виджеты замирают на всех мониторах:\n"
                       "не рисуют, не снимают стекло и не опрашивают датчики, пинг и плеер.\n"
                       "Закрыл или свернул игру — сразу оживают со свежими данными.\n"
                       "Выкл — замирают только виджеты на мониторе с игрой, на втором видны пинг и температура.")
-        game = QLabel(tr("Игровой режим"))
-        game.setToolTip(game_tip)
-        row.addWidget(game)
         self.game_pause = Switch()
-        self.game_pause.setToolTip(game_tip)
-        self.game_pause.set_quiet(config.section("app").get("game_pause", True))
+        self.game_pause.set_quiet(app.get("game_pause", True))
         self.game_pause.toggled.connect(self.set_game_pause)
-        row.addWidget(self.game_pause)
+        r = add(grid, r, tr("Игровой режим"), self.game_pause, game_tip,
+                tr("В игре и видео на весь экран виджеты замирают"))
+        self.on_shots = Switch()
+        self.on_shots.set_quiet(bool(app.get("on_screenshots")))
+        self.on_shots.toggled.connect(self.set_on_screenshots)
+        r = add(grid, r, tr("Видно в стримах и на скриншотах"), self.on_shots,
+                tr("Обычно виджеты прячутся от снимков экрана — так живое стекло видит, что под ним;\n"
+                   "при PrtSc и Win+Shift+S они показываются сами.\n"
+                   "Включи, чтобы их было видно в демонстрации экрана Discord, OBS, «Ножницах» и записи экрана.\n"
+                   "Тогда стекло берётся из обоев или кадра Wallpaper Engine (окна под виджетом не просвечивают).\n"
+                   "У острова — свой такой тумблер: «Остров» → «Вид»."),
+                tr("Демонстрация в Discord, OBS, «Ножницы»"))
+        left.addWidget(box)
+
+        # ---- рабочий стол
+        box, grid = card(tr("Рабочий стол"))
+        r = 0
         # закрепить места и магнит — раз виджеты таскаются всегда, случайно сдвинуть их легко
-        for key, text, default, tip in (
+        for key, text, default, tip, note in (
                 ("locked", tr("Закрепить"), False,
                  tr("Виджеты не сдвинуть мышью — случайно не уедут.\n"
-                    "Клики, меню, свайп у фото и прокрутка работают как обычно.")),
+                    "Клики, меню, свайп у фото и прокрутка работают как обычно."),
+                 tr("Виджеты не сдвинуть мышью")),
                 ("snap", tr("Магнит"), True,
                  tr("Виджет липнет к краям экрана и к соседним виджетам — ровными рядами.\n"
-                    "Выкл — ставится точно куда отпустил. Разово без магнита — тащить с Alt."))):
-            row.addSpacing(10)
-            label = QLabel(text)
-            label.setToolTip(tip)
-            row.addWidget(label)
+                    "Выкл — ставится точно куда отпустил. Разово без магнита — тащить с Alt."),
+                 tr("Липнут к краям экрана и друг к другу"))):
             sw = Switch()
-            sw.setToolTip(tip)
-            sw.set_quiet(bool(config.section("app").get(key, default)))
+            sw.set_quiet(bool(app.get(key, default)))
             sw.toggled.connect(lambda on, k=key: self.set_app_flag(k, on))
-            row.addWidget(sw)
-        app = config.section("app")
-        self.glass_labels = {}
-        for key, text, lo, hi, default, unit, tip in (
-                ("fill", tr("Заливка"), 20, 100, 62, "%",
-                 tr("Насколько плотное стекло у всех виджетов (и живое, и изморозь).\n"
-                 "100% — сплошная плитка, ничего не просвечивает; 20% — почти прозрачное.")),
-                ("blur", tr("Размытие"), 0, 10, glass.BLUR, "",
-                 tr("Насколько размыто то, что под стеклом.\n"
-                 "С акрилом Windows: 0 — без размытия, 1–4 — лёгкое размытие, 5–10 — полный акрил.\n"
-                 "Без него: 0 — видно чётко, 10 — сплошные мягкие пятна.")),
-                ("haze", tr("Замутнение"), glass.HAZE_MIN, 100, 50, "%",
-                 tr("Сколько серой (тёмное стекло) или молочной (светлое) дымки поверх размытого.\n"
-                 "0 — чистые цвета, 100 — почти сплошная дымка.\n"
-                 "В минусе — ещё и без приглушения: под стеклом сочные, яркие цвета."))):
-            value = app.get(key, default)
-            label = QLabel(f"{text} {value}{unit}")
-            label.setToolTip(tip)
-            glass_row.addWidget(label)
-            slider = QSlider(Qt.Horizontal, minimum=lo, maximum=hi, value=value)
-            slider.setFixedWidth(140)
-            slider.setToolTip(tip)
-            slider.valueChanged.connect(lambda v, k=key: self.set_glass(k, v))
-            glass_row.addWidget(slider)
-            glass_row.addSpacing(14)
-            self.glass_labels[key] = (label, text, unit)
+            r = add(grid, r, text, sw, tip, note)
+        refresh_btn = PillButton(tr("Обновить виджеты"))
+        refresh_btn.clicked.connect(self.refresh_widgets)
+        r = add(grid, r, tr("Съехали или зависли"), refresh_btn,
+                tr("Виджеты съехали, пропали или зависли (например, после игры) — вернуть их\n"
+                   "на свои места, показать и перерисовать стекло. Ничего не сбрасывается."),
+                tr("Вернуть по местам — ничего не сбросится"))
+        left.addWidget(box)
+
+        # ---- программа
+        box, grid = card(tr("Программа"))
+        r = 0
+        self.lang = Segmented(list(LANGS), LANG)
+        self.lang.changed.connect(self.set_lang)
+        r = add(grid, r, tr("Язык"), self.lang, tr("Язык меняется перезапуском программы (пара секунд)."),
+                tr("Перезапуск — пара секунд"))
+        quit_btn = PillButton(tr("Выйти из программы"))
+        quit_btn.clicked.connect(self.quit)
+        r = add(grid, r, tr("Закрыть совсем"), quit_btn,
+                tr("Закрыть программу совсем: виджеты уберутся с рабочего стола, значок в трее пропадёт."),
+                tr("Виджеты уберутся со стола, значок из трея пропадёт"))
+        left.addWidget(box)
+        left.addStretch()
+
+        # ---- стекло
+        box, grid = card(tr("Стекло виджетов"),
+                         tr("Для всех виджетов разом. Одному виджету — правый клик по нему → «Стекло»."))
+        r = 0
         theme_tip = (tr("Тема всех виджетов разом.\n"
                      "Авто — каждый виджет сам по цвету обоев под ним: над светлым — светлое стекло и тёмный текст,\n"
                      "над тёмным — тёмное стекло и белый текст.\n"
                      "Тёмная / Светлая — у всех одинаково. Одному виджету — в его меню (правый клик → Стекло)."))
-        theme_label = QLabel(tr("Тема"))
-        theme_label.setToolTip(theme_tip)
-        glass_row.addWidget(theme_label)
         self.theme_all = Segmented([("auto", tr("Авто")), ("dark", tr("Тёмная")), ("light", tr("Светлая"))],
                                    app.get("theme", "auto"))
-        self.theme_all.setToolTip(theme_tip)
         self.theme_all.changed.connect(self.set_theme_all)
-        glass_row.addWidget(self.theme_all)
-        glass_row.addSpacing(14)
-        acrylic = QLabel(tr("Акрил"))
-        acrylic.setToolTip(tr("Вкл — настоящий акрил: под виджетом размыто то, что за ним (и живые обои),\n"
-                           "«Размытие» и «Замутнение» его настраивают; «Заливка» не нужна — стекло сплошное.\n"
-                           "Выкл — простая полупрозрачная изморозь, её плотность — «Заливка»."))
-        glass_row.addWidget(acrylic)
+        r = add(grid, r, tr("Тема"), self.theme_all, theme_tip, tr("Авто — по обоям под каждым виджетом"))
         self.acrylic = Switch()
-        self.acrylic.setToolTip(acrylic.toolTip())
         self.acrylic.set_quiet(app.get("acrylic", True))
         self.acrylic.toggled.connect(self.set_acrylic)
-        glass_row.addWidget(self.acrylic)
-        glass_row.addStretch()
-        row.addStretch()
-        refresh_btn = PillButton(tr("Обновить виджеты"))
-        refresh_btn.setToolTip(tr("Виджеты съехали, пропали или зависли (например, после игры) — вернуть их\n"
-                                  "на свои места, показать и перерисовать стекло. Ничего не сбрасывается."))
-        refresh_btn.clicked.connect(self.refresh_widgets)
-        row.addWidget(refresh_btn)
-        quit_btn = PillButton(tr("Выйти из программы"))
-        quit_btn.setToolTip(tr("Закрыть программу совсем: виджеты уберутся с рабочего стола, значок в трее пропадёт."))
-        quit_btn.clicked.connect(self.quit)
-        row.addWidget(quit_btn)
-        page_lay.addWidget(bar)
+        r = add(grid, r, tr("Акрил"), self.acrylic,
+                tr("Вкл — настоящий акрил: под виджетом размыто то, что за ним (и живые обои),\n"
+                   "«Размытие» и «Замутнение» его настраивают; «Заливка» не нужна — стекло сплошное.\n"
+                   "Выкл — простая полупрозрачная изморозь, её плотность — «Заливка»."),
+                tr("Под виджетом размыто то, что за ним"))
+        self.boost = Switch()
+        self.boost.set_quiet(bool(app.get("boost_refresh", False)))
+        self.boost.toggled.connect(self.set_boost)
+        # плашка под переключателем (видна, пока он включён): свой цвет — тема её не перекрашивает
+        self.boost_warn = WarnChip(tr("Высокая нагрузка: заметно больше процессора и ОЗУ"))
+        self.boost_warn.set_text(self.boost_warn.text, strong=True)
+        self.boost_warn.setVisible(bool(app.get("boost_refresh", False)))
+        grid.addWidget(self.boost_warn, r + 1, 0, 1, 3, Qt.AlignLeft)
+        r = add(grid, r, tr("Повышенное обновление"), self.boost,
+                tr("Вкл — стекло виджетов обновляется вчетверо чаще (120 раз в секунду вместо 30),\n"
+                   "пока двигаешь мышь, окна или идут живые обои: плавнее, но больше нагрузки на процессор.\n"
+                   "В покое стекло обновляется редко в любом случае."),
+                tr("Вчетверо чаще: плавнее, но больше нагрузки"))
+        r += 1  # строка плашки
+        self.glass_labels = {}
+        for key, text, lo, hi, default, unit, tip, note in (
+                ("blur", tr("Размытие"), 0, 10, glass.BLUR, "",
+                 tr("Насколько размыто то, что под стеклом.\n"
+                 "С акрилом Windows: 0 — без размытия, 1–4 — лёгкое размытие, 5–10 — полный акрил.\n"
+                 "Без него: 0 — видно чётко, 10 — сплошные мягкие пятна."),
+                 tr("0 — чётко, 10 — мягкие пятна")),
+                ("haze", tr("Замутнение"), glass.HAZE_MIN, 100, 50, "%",
+                 tr("Сколько серой (тёмное стекло) или молочной (светлое) дымки поверх размытого.\n"
+                 "0 — чистые цвета, 100 — почти сплошная дымка.\n"
+                 "В минусе — ещё и без приглушения: под стеклом сочные, яркие цвета."),
+                 tr("Дымка поверх цвета; в минусе — сочнее")),
+                ("fill", tr("Заливка"), 20, 100, 62, "%",
+                 tr("Насколько плотное стекло у всех виджетов (и живое, и изморозь).\n"
+                 "100% — сплошная плитка, ничего не просвечивает; 20% — почти прозрачное."),
+                 tr("Плотность стекла без акрила"))):
+            value = app.get(key, default)
+            slider = QSlider(Qt.Horizontal, minimum=lo, maximum=hi, value=value)
+            slider.setFixedWidth(170)
+            slider.valueChanged.connect(lambda v, k=key: self.set_glass(k, v))
+            label = QLabel(f"{value}{unit}", objectName="dim")
+            label.setFixedWidth(42)
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            r = add(grid, r, text, slider, tip, note, label)
+            self.glass_labels[key] = (label, "", unit)
+        right.addWidget(box)
+        right.addStretch()
+        self.settings_page = settings
         self.stack = QStackedWidget()
         self.stack.setAttribute(Qt.WA_TranslucentBackground)
         self.stack.addWidget(page)
@@ -1111,7 +1263,8 @@ class Catalog(DesktopWidget):
         for name, sec in (("island", sections.IslandPage(Switch, Segmented)),
                           ("weather", sections.WeatherPage(Switch, Segmented, PillButton)),
                           ("themes", sections.ThemesPage(Segmented, PillButton)),
-                          ("mods", sections.ModsPage(Switch, PillButton, self.mod_changed))):
+                          ("mods", sections.ModsPage(Switch, PillButton, self.mod_changed, Segmented)),
+                          ("settings", self.settings_page)):
             holder = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
             holder.setWidget(sec)
             holder.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1189,16 +1342,19 @@ class Catalog(DesktopWidget):
         "weather": "Место и сайт погоды — для виджетов погоды и пилюли острова",
         "themes": "Цвет стекла и кнопок — у всех виджетов и острова сразу",
         "mods": "Дополнения от сообщества, проверенные автором Liquid Desktop",
+        "settings": "Запуск, рабочий стол и стекло — для всех виджетов сразу",
     }
 
     def show_section(self, name):
         """Раздел окна: «Виджеты» (каталог), «Остров», «Погода»."""
         if name not in self.pages:
             return
-        self.section_bar.set_quiet(name)
+        self.section_bar.set_quiet(name)  # «Настройки» — не вкладка: капля прячется, горит шестерёнка
+        self.gear_btn.active = name == "settings"
+        self.gear_btn.update()
         old, new = self.stack.currentWidget(), self.pages[name]
         self.title_label.setText({"widgets": tr("Виджеты"), "island": tr("Остров"), "weather": tr("Погода"),
-                                  "themes": tr("Темы"), "mods": tr("Моды")}[name])
+                                  "themes": tr("Темы"), "mods": tr("Моды"), "settings": tr("Настройки")}[name])
         self.sub_label.setText(tr(self.SECTION_SUBS[name]))
         if new is not old:
             order = list(self.pages.values())
@@ -1428,7 +1584,7 @@ class Catalog(DesktopWidget):
         import mods
         key = f"mod_{mid}"
         old = next((c for c in widgets.ALL if c.key == key), None)
-        inst = mods.installed().get(mid)
+        inst = mods.builtin().get(mid) or mods.installed().get(mid)  # встроенный (Блокбаст) или поставленный
         want = inst is not None and mods.is_enabled(mid)
         if old is not None and want and old.mod_info.get("version") == inst["version"] \
                 and old.mod_info.get("files") == inst["files"]:
@@ -1472,8 +1628,19 @@ class Catalog(DesktopWidget):
         """Язык: сохранить и перезапуститься — подписи меню и списков собираются при запуске."""
         config.section("app")["lang"] = name
         config.save()
-        QProcess.startDetached(sys.executable, [os.path.join(ROOT, "main.py"), "--restart"])
+        QProcess.startDetached(sys.executable, [os.path.join(ROOT, "main.py"), "--restart", "--section", "settings"])
         self.quit()
+
+    def set_boost(self, on):
+        """«Повышенное обновление»: стекло 120 раз в секунду вместо 30 — сохраняется и сразу действует у всех."""
+        config.section("app")["boost_refresh"] = bool(on)
+        config.save()
+        core.GLASS_HZ = 120 if on else 30
+        self.boost_warn.setVisible(bool(on))
+        for w in list(self.instances.values()):
+            w.interval = None  # set_rate заново посчитает интервал по новой частоте
+            w.set_rate()
+        self.set_rate()
 
     def set_app_flag(self, key, on):
         config.section("app")[key] = bool(on)
@@ -1513,7 +1680,7 @@ class Catalog(DesktopWidget):
     def set_glass(self, key, value):
         """Заливка / размытие / замутнение стекла: виджеты и превью перерисовываются сразу."""
         label, text, unit = self.glass_labels[key]
-        label.setText(f"{text} {value}{unit}")
+        label.setText(f"{text} {value}{unit}".strip())
         config.section("app")[key] = value
         config.save()
         for w in list(self.instances.values()):
@@ -1937,6 +2104,9 @@ def already_running():
     """Уже запущено? Тогда передать той копии команду: по умолчанию «открыть окно»;
     main.py --cmd snap — показать виджеты снимкам экрана на несколько секунд; --cmd edit / pin — «Двигать» / «Готово»."""
     cmd = sys.argv[sys.argv.index("--cmd") + 1] if "--cmd" in sys.argv else "show"
+    if "--tray" in sys.argv and "--cmd" not in sys.argv:
+        # автозапуск: Планировщик и запись Run могут запустить нас дважды — вторая копия окно не открывает
+        cmd = "ping"
     sock = QLocalSocket()
     sock.connectToServer(SERVER)
     if sock.waitForConnected(300):
@@ -1966,6 +2136,55 @@ def set_autostart(on):
                 winreg.DeleteValue(k, "DesktopWidgets")
             except OSError:
                 pass
+    # schtasks — отдельный процесс, ~0.2 с: в фоне, запуск программы не ждёт
+    threading.Thread(target=_logon_task, args=(on,), daemon=True).start()
+
+
+TASK_NAME = "LiquidDesktop Widgets"
+
+
+def _logon_task(on):
+    """Задача Планировщика «при входе» — основной автозапуск. Запись Run Windows запускает с задержкой после входа
+    (тестер: «виджеты при запуске Windows появляются поздно»), задачу — сразу. Run остаётся запасным: запустит
+    вторую копию — та увидит первую и тихо выйдет (already_running с --tray). Права админа не нужны: задача —
+    только для своего пользователя. Не вышло — остаётся Run, как раньше."""
+    import subprocess
+    from xml.sax.saxutils import escape
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        if not on:
+            subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], capture_output=True, timeout=15,
+                           creationflags=flags)
+            return
+        user = escape(f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\"))
+        pyw = escape(os.path.join(os.path.dirname(sys.executable), "pythonw.exe"))
+        main_py = escape(os.path.join(ROOT, "main.py"))
+        xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Liquid Desktop: widgets at sign-in</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>{pyw}</Command><Arguments>"{main_py}" --tray</Arguments>
+    <WorkingDirectory>{escape(ROOT)}</WorkingDirectory></Exec></Actions>
+</Task>"""
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), "liquid_desktop_task.xml")
+        with open(path, "w", encoding="utf-16") as f:
+            f.write(xml)
+        r = subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", path, "/F"], capture_output=True,
+                           timeout=15, creationflags=flags)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        if r.returncode != 0:
+            applog.warn(f"автозапуск: задача Планировщика не создана (код {r.returncode}) — остаётся запись Run")
+    except Exception as err:
+        applog.error("main._logon_task", err)
 
 
 ISLAND_SERVER = "DynamicIsland-Fluid"
@@ -2066,6 +2285,7 @@ def main():
     setup_log()  # после проверки: вторая копия (просит открыть окно и выходит) журнал не трогает
     _app = config.section("app")
     skins.apply(_app.get("skin", "liquid"), _app.get("custom_skin"), skins.glow_size_of(_app, _app.get("skin", "liquid")))
+    core.GLASS_HZ = 120 if _app.get("boost_refresh") else 30  # «Повышенное обновление»
     applog.log_screens(app)
     app.setQuitOnLastWindowClosed(False)
     app.setFont(QFont("Segoe UI", 10))

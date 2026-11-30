@@ -47,7 +47,10 @@ def main():
                 if os.path.exists(stored):
                     folder = os.path.dirname(original)
                     folder = folder if os.path.isdir(folder) else desktop_dir()
-                    shutil.move(stored, free(folder, os.path.basename(original)))
+                    try:
+                        shutil.move(stored, free(folder, os.path.basename(original)))
+                    except OSError:  # общий стол (C:\Users\Public\Desktop) без прав — на свой стол
+                        shutil.move(stored, free(desktop_dir(), os.path.basename(original)))
                 moved.pop(stored)
                 items = section.get("items")
                 if isinstance(items, list):

@@ -77,7 +77,13 @@ class TodoWidget(DesktopWidget):
 
     def rebuild_list(self):
         while self.list.count():
-            self.list.takeAt(0).widget().deleteLater()
+            old = self.list.takeAt(0).widget()
+            # спрятать сразу: deleteLater удаляет только на следующем витке событий, а до тех пор старые строки
+            # рисовались под новыми (превью каталога снимается сразу после перестройки — дела наезжали друг на
+            # друга кашей, проверка 26.11.2026)
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
         for i, item in enumerate(self.cfg["items"]):
             self.list.addWidget(Item(item["text"], item["done"], lambda on, i=i: self.toggle_item(i, on)))
         done = sum(it["done"] for it in self.cfg["items"])

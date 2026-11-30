@@ -132,7 +132,10 @@ def installed():
     out = {}
     if not os.path.isdir(STORE):
         return out
+    inside = builtin()
     for mid in sorted(os.listdir(STORE)):
+        if mid in inside:  # встроенный: старая копия в хранилище (с 0.4.4) не нужна — грузится из программы
+            continue
         path = os.path.join(STORE, mid, "mod.json")
         if not ID_RE.match(mid) or not os.path.isfile(path):
             continue
@@ -143,6 +146,39 @@ def installed():
             if e["id"] != mid:
                 continue
             e["source"] = raw.get("source") if raw.get("source") in ("catalog", "local", "bundled") else "catalog"
+            e["folder"] = os.path.join(STORE, mid)
+            out[mid] = e
+        except (OSError, ValueError) as err:
+            errors[mid] = str(err)
+    return out
+
+
+def builtin():
+    """Встроенные моды — папки bundled_mods/ в самой программе: {id: запись из mod.json (+ source «builtin»)}.
+    Не ставятся и не удаляются, только включаются; обновляются вместе с программой."""
+    out = {}
+    if not os.path.isdir(BUNDLED):
+        return out
+    for mid in sorted(os.listdir(BUNDLED)):
+        path = os.path.join(BUNDLED, mid, "mod.json")
+        if not ID_RE.match(mid) or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+            folder = os.path.join(BUNDLED, mid)
+            sums = {}  # список файлов — сами (у встроенного его в mod.json нет); по нему каталог видит обновление
+            for base, dirs, names in os.walk(folder):
+                dirs[:] = [d for d in dirs if not d.startswith((".", "__"))]
+                for n in names:
+                    rel = os.path.relpath(os.path.join(base, n), folder).replace("\\", "/")
+                    if rel != "mod.json" and os.path.splitext(n)[1].lower() in EXTS:
+                        with open(os.path.join(base, n), "rb") as fh:
+                            sums[rel] = _sha(fh.read())
+            e = check_entry({**raw, "files": sums})
+            if e["id"] != mid:
+                continue
+            e["source"], e["folder"] = "builtin", folder
             out[mid] = e
         except (OSError, ValueError) as err:
             errors[mid] = str(err)
@@ -251,6 +287,9 @@ def install_local(folder, source="local"):
 def remove(mid):
     if not ID_RE.match(mid):
         return
+    if mid in builtin():  # встроенный не удаляется — только выключается
+        set_enabled(mid, False)
+        return
     set_enabled(mid, False)
     shutil.rmtree(os.path.join(STORE, mid), ignore_errors=True)
     errors.pop(mid, None)
@@ -288,31 +327,20 @@ def _guard(cls, mid):
 
 
 def seed_bundled():
-    """Моды из bundled_mods/ (идут в установщике): в первый раз — поставить и включить; вышла новая версия
-    такого мода вместе с программой — обновить. Выключил или удалил сам — больше не трогаем (список seeded)."""
-    if not os.path.isdir(BUNDLED):
+    """Встроенные моды (bundled_mods/): в первый раз — включить (дальше выключил сам — не трогаем, список seeded).
+    Копия, которую 0.4.4 ставила в хранилище, больше не нужна — убираем (настройки мода живут в config.json)."""
+    inside = builtin()
+    if not inside:
         return
     s = _state()
     seeded = s.get("seeded") if isinstance(s.get("seeded"), list) else []
-    have = installed()
     changed = False
-    for mid in sorted(os.listdir(BUNDLED)):
-        folder = os.path.join(BUNDLED, mid)
-        if not ID_RE.match(mid) or not os.path.isfile(os.path.join(folder, "mod.json")):
-            continue
-        try:
-            with open(os.path.join(folder, "mod.json"), encoding="utf-8") as f:
-                version = str(json.load(f).get("version", ""))
-        except (OSError, ValueError) as err:
-            applog.error(f"mods.bundled {mid}", err)
-            continue
-        inst = have.get(mid)
-        first = mid not in seeded
-        if first and inst is None or (inst is not None and inst["source"] == "bundled" and newer(version, inst["version"])):
-            got, err = install_local(folder, "bundled")
-            if err:
-                continue
-        if first:
+    for mid in inside:
+        old = os.path.join(STORE, mid)
+        if os.path.isdir(old):
+            shutil.rmtree(old, ignore_errors=True)
+            applog.line(f"моды: {mid} теперь встроенный — копия в хранилище убрана")
+        if mid not in seeded:
             seeded.append(mid)
             if mid not in s["enabled"]:
                 s["enabled"].append(mid)
@@ -321,7 +349,6 @@ def seed_bundled():
         s["seeded"] = seeded
         config.save()
 
-
 def load_one(mid, e=None):
     """Один включённый мод -> класс виджета (или None, причина — в errors). Можно звать и на ходу:
     поставили / включили мод — его виджет сразу в каталоге, без перезапуска (каталог: Catalog.mod_changed)."""
@@ -329,13 +356,13 @@ def load_one(mid, e=None):
     import icons
     import lang
     if e is None:
-        e = installed().get(mid)
+        e = builtin().get(mid) or installed().get(mid)
     if e is None:
         return None
     try:
         if e["api"] > API:
             raise ValueError("мод для более новой версии программы")
-        folder = os.path.join(STORE, mid)
+        folder = e.get("folder") or os.path.join(STORE, mid)
         name = f"liquid_mod_{mid}"
         spec = importlib.util.spec_from_file_location(name, os.path.join(folder, *e["entry"].split("/")))
         module = importlib.util.module_from_spec(spec)
@@ -346,7 +373,7 @@ def load_one(mid, e=None):
         cls = getattr(module, e["class"], None)
         if not (isinstance(cls, type) and issubclass(cls, DesktopWidget)):
             raise ValueError(f"в {e['entry']} нет виджета {e['class']}")
-        en = lang.LANG == "en"
+        en = lang.LANG != "ru"  # у мода два языка: русский и английский — остальным английский
         cls.key = f"mod_{mid}"
         cls.title = (e["name_en"] if en and e["name_en"] else e["name"])
         desc = (e["description_en"] if en and e["description_en"] else e["description"])
@@ -375,7 +402,7 @@ def load_widgets():
         seed_bundled()
     except Exception as err:
         applog.error("mods.seed_bundled", err)
-    have = installed()
+    have = {**installed(), **builtin()}
     out = []
     for mid in list(_state()["enabled"]):
         if mid in have:

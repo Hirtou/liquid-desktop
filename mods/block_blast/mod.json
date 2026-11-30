@@ -6,7 +6,7 @@
   "description_en": "Puzzle: place pieces and blast lines",
   "author": "velzevul02",
   "author_url": "",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "api": 1,
   "type": "widget",
   "entry": "widget.py",

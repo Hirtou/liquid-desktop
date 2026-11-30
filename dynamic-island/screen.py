@@ -2,12 +2,13 @@
 что впереди (игра на весь экран). Всё, что трогает снимок, работает и в фоновом потоке."""
 import applog
 import ctypes
+import os
 import threading
 from ctypes import wintypes as wt
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QColor, QImage
 
 user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
 user32.GetDC.restype = wt.HDC
@@ -31,6 +32,12 @@ gdi32.BitBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctype
                          ctypes.c_int, ctypes.c_int, wt.DWORD]
 gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
 gdi32.DeleteDC.argtypes = [wt.HDC]
+user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsIconic.argtypes = [wt.HWND]
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+ctypes.windll.dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
 
 
 class _BMI(ctypes.Structure):
@@ -93,6 +100,210 @@ def grab_small(x, y, w, h, sw, sh):
         user32.ReleaseDC(None, sdc)
 
 
+_WALL = {"key": None, "img": None}
+
+
+_WPE = {"at": 0.0, "wins": []}
+
+
+def _wpe_windows():
+    """[(hwnd, (l, t, r, b))] — большие видимые окна Wallpaper Engine (физ. пиксели); раз в 2 с заново."""
+    import time
+    now = time.monotonic()
+    if now - _WPE["at"] < 2.0:
+        return _WPE["wins"]
+    _WPE["at"] = now
+    try:
+        import psutil
+        pids = {p.pid for p in psutil.process_iter(["name"])
+                if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe")}
+    except Exception:
+        pids = set()
+    out = []
+    if pids:
+        pid = wt.DWORD()
+
+        def add(hw):
+            user32.GetWindowThreadProcessId(hw, ctypes.byref(pid))
+            if pid.value in pids and user32.IsWindowVisible(hw):
+                r = wt.RECT()
+                user32.GetWindowRect(hw, ctypes.byref(r))
+                if r.right - r.left >= 320 and r.bottom - r.top >= 200:
+                    out.append((hw, (r.left, r.top, r.right, r.bottom)))
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def child(hw, _):
+            add(hw)
+            return True
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def top(hw, _):
+            add(hw)
+            user32.EnumChildWindows(hw, child, 0)
+            return True
+        user32.EnumWindows(top, 0)
+    _WPE["wins"] = out
+    return out
+
+
+def _wpe_small(x, y, w, h, sw, sh):
+    """Кадр живых обоев прямо из окна Wallpaper Engine (наших окон в нём нет) -> sw×sh RGB или None."""
+    cx, cy = x + w // 2, y + h // 2
+    hit = next(((hw, r) for hw, r in _wpe_windows() if r[0] <= cx < r[2] and r[1] <= cy < r[3]), None)
+    if hit is None:
+        return None
+    hw, (l, t, r, b) = hit
+    x0, y0, x1, y1 = max(x, l), max(y, t), min(x + w, r), min(y + h, b)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    gw, gh = x1 - x0, y1 - y0
+    wdc = user32.GetDC(hw)
+    if not wdc:
+        return None
+    mdc = gdi32.CreateCompatibleDC(wdc)
+    bmi = _BMI(ctypes.sizeof(_BMI), gw, -gh, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = ctypes.c_void_p()
+    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+    old = gdi32.SelectObject(mdc, bmp)
+    try:
+        if not gdi32.BitBlt(mdc, 0, 0, gw, gh, wdc, x0 - l, y0 - t, 0x00CC0020):
+            return None
+        buf = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (gh, gw * 4))
+        img = QImage(buf.data, gw, gh, gw * 4, QImage.Format_RGB32)
+        img = img.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
+        out = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
+        return out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
+    finally:
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(hw, wdc)
+
+
+_SKIP_UNDER = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+
+def _windows_under(x, y, limit=4):
+    """Окна чужих программ в точке (x, y) (физ. пиксели), сверху вниз, до рабочего стола: [(hwnd, rect), ...].
+    Свои окна, невидимые, свёрнутые, спрятанные системой (cloaked) и сквозные оверлеи (FPS-счётчики) не считаем."""
+    own = os.getpid()
+    found = []
+    pid = wt.DWORD()
+    cloaked = ctypes.c_int()
+    cls = ctypes.create_unicode_buffer(64)
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def each(hw, _):
+        if not user32.IsWindowVisible(hw) or user32.IsIconic(hw):
+            return True
+        user32.GetWindowThreadProcessId(hw, ctypes.byref(pid))
+        if pid.value == own:
+            return True
+        r = wt.RECT()
+        user32.GetWindowRect(hw, ctypes.byref(r))
+        if not (r.left <= x < r.right and r.top <= y < r.bottom):
+            return True
+        ex = user32.GetWindowLongW(hw, -20)  # GWL_EXSTYLE
+        if ex & 0x20 and ex & 0x80000:  # WS_EX_TRANSPARENT + WS_EX_LAYERED — сквозь него кликают, это оверлей
+            return True
+        if ctypes.windll.dwmapi.DwmGetWindowAttribute(hw, 14, ctypes.byref(cloaked), 4) == 0 and cloaked.value:
+            return True
+        user32.GetClassNameW(hw, cls, 64)
+        if cls.value in _SKIP_UNDER:
+            return False  # дошли до рабочего стола
+        if cls.value == "ApplicationFrameWindow":
+            # рамка приложений из Магазина («Параметры», «Калькулятор»): PrintWindow даёт ровную заливку без
+            # содержимого — рисует его окно ниже (Windows.UI.Core.CoreWindow), его и берём
+            return True
+        found.append((hw, (r.left, r.top, r.right, r.bottom)))
+        return len(found) < limit
+    user32.EnumWindows(each, 0)
+    return found
+
+
+def _print_small(hw, rect, x, y, w, h, sw, sh):
+    """Кусок окна hw (PrintWindow: окно само рисует себя, нас в этой картинке нет) -> sw×sh RGB или None."""
+    l, t, r, b = rect
+    ww, wh = r - l, b - t
+    if ww <= 0 or wh <= 0:
+        return None
+    sdc = user32.GetDC(None)
+    mdc = gdi32.CreateCompatibleDC(sdc)
+    bmi = _BMI(ctypes.sizeof(_BMI), ww, -wh, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = ctypes.c_void_p()
+    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+    old = gdi32.SelectObject(mdc, bmp)
+    try:
+        if not user32.PrintWindow(hw, mdc, 2):  # PW_RENDERFULLCONTENT — и окна на DirectX/Chromium
+            return None
+        x0, y0 = max(0, x - l), max(0, y - t)
+        x1, y1 = min(ww, x + w - l), min(wh, y + h - t)
+        if x0 >= x1 or y0 >= y1:
+            return None
+        buf = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (wh, ww, 4))
+        part = np.ascontiguousarray(buf[y0:y1, x0:x1])
+        # кусок острова за краем окна — краевыми пикселями (окно уже экрана, остров шире окна)
+        pads = ((y0 - (y - t), (y + h - t) - y1), (x0 - (x - l), (x + w - l) - x1), (0, 0))
+        if any(a or z for a, z in pads):
+            part = np.pad(part, pads, mode="edge")
+        img = QImage(part.data, part.shape[1], part.shape[0], part.shape[1] * 4, QImage.Format_RGB32)
+        img = img.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
+        out = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
+        return out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
+    finally:
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(None, sdc)
+
+
+def under_small(x, y, w, h, sw, sh):
+    """«Видно в стримах»: что под островом, не снимая экран (на экране мы видны — сняли бы себя).
+    Под островом окно — оно само рисует себя в картинку (PrintWindow); рабочий стол — кадр живых обоев или обои."""
+    # Не всякое окно умеет нарисовать себя: рамка приложений из Магазина («Параметры» — ApplicationFrameHost)
+    # отдаёт ровную заливку, без содержимого. Такое пропускаем — следующее окно (их CoreWindow) рисует как надо
+    for hw, rect in _windows_under(x + w // 2, y + h // 2):
+        try:
+            got = _print_small(hw, rect, x, y, w, h, sw, sh)
+        except Exception:
+            got = None
+        if got is not None and (float(got.std()) >= 1.5 or float(got.mean()) > 1.0):
+            return got  # совсем чёрное и ровное — окно себя не нарисовало, пробуем следующее
+    return wallpaper_small(x, y, w, h, sw, sh)
+
+
+def wallpaper_small(x, y, w, h, sw, sh):
+    """Кусок обоев (физ. пиксели экрана) -> уменьшенный sw×sh RGB-массив. Для «видно в стримах»: остров тогда
+    не прячется от снимков и снять экран под собой не может (снял бы сам себя) — стекло из обоев.
+    Идут живые обои (Wallpaper Engine) — кадр из их окна; нет — картинка обоев Windows."""
+    live = _wpe_small(x, y, w, h, sw, sh)
+    if live is not None:
+        return live
+    buf = ctypes.create_unicode_buffer(520)
+    user32.SystemParametersInfoW(0x73, 520, buf, 0)  # SPI_GETDESKWALLPAPER
+    path = buf.value
+    if not path or not os.path.exists(path):
+        path = os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper")
+    sw_, sh_ = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # главный экран, физ. пиксели
+    try:
+        key = (path, os.path.getmtime(path), sw_, sh_)
+    except OSError:
+        key = (path, 0, sw_, sh_)
+    if _WALL["key"] != key:
+        img = QImage(path)
+        if img.isNull():
+            img = QImage(sw_, sh_, QImage.Format_RGB32)
+            img.fill(QColor(40, 42, 50))
+        # как «Заполнение» в Windows: по меньшей стороне, лишнее по краям обрезано
+        img = img.scaled(sw_, sh_, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        img = img.copy((img.width() - sw_) // 2, (img.height() - sh_) // 2, sw_, sh_).convertToFormat(QImage.Format_RGB32)
+        _WALL["key"], _WALL["img"] = key, img
+    part = _WALL["img"].copy(x, y, w, h).scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    part = part.convertToFormat(QImage.Format_RGB888)
+    out = np.frombuffer(part.constBits(), np.uint8, part.sizeInBytes())
+    return out.reshape(sh, part.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
+
+
 def _box(a, r, axis):
     pad = [(0, 0)] * a.ndim
     pad[axis] = (r + 1, r)
@@ -113,15 +324,19 @@ def blur(a, r):
 TO_LIGHT, TO_DARK = 0.40, 0.34  # авто-тема: фон светлее — светлая, темнее — тёмная (между — как была)
 
 
-def frosted(x, y, w, h, radius=2, haze=50, theme="dark", prev_dark=True):
+def frosted(x, y, w, h, radius=2, haze=50, theme="dark", prev_dark=True, wallpaper=False):
     """Что под окном острова -> (готовое стекло, яркость фона 0..1). Фоновый поток.
     Маленькая картинка (её растягивает painter); radius — размытие в уменьшенной копии.
     Цвет считается ровно как у стекла виджетов (их glass.render): та же насыщенность, то же притемнение
     и та же дымка по «замутнению» — чтобы остров с настройкой «как у виджетов» и выглядел как виджеты.
     Раньше дымку клал сам остров, своей формулой (не меньше 45% тёмного), и был заметно темнее виджетов."""
-    small = grab_small(x, y, w, h, max(8, w // 6), max(4, h // 6)).astype(np.float32) / 255
-    if radius > 0:
-        small = blur(small, radius)
+    take = under_small if wallpaper else grab_small  # «видно в стримах»: окно под островом / обои, не экран
+    small = take(x, y, w, h, max(8, w // 6), max(4, h // 6)).astype(np.float32) / 255
+    if radius > 0:  # дробный радиус (шкала ползунка — island.blur_radius): смесь двух соседних целых
+        lo = int(radius)
+        f = radius - lo
+        a = blur(small, lo) if lo > 0 else small
+        small = a if f < 0.02 else a * (1 - f) + blur(small, lo + 1) * f
     lum = float((small[..., 0] * 0.3 + small[..., 1] * 0.59 + small[..., 2] * 0.11).mean())
     dark = theme == "dark" if theme in ("dark", "light") else lum < (TO_LIGHT if prev_dark else TO_DARK)
     gray = small.mean(axis=2, keepdims=True)
@@ -135,8 +350,37 @@ def frosted(x, y, w, h, radius=2, haze=50, theme="dark", prev_dark=True):
         k = 0.97 * t ** 0.5
         small = gray + (small - gray) * (1.15 + 0.35 * vivid)
         small = small * (1 - k) + np.array([0.93, 0.93, 0.95], np.float32) * k
-    out = np.ascontiguousarray((np.clip(small, 0, 1) * 255).astype(np.uint8))
+    small = _readable(np.clip(small, 0, 1), dark)
+    out = np.ascontiguousarray((small * 255).astype(np.uint8))
     return QImage(out.data, out.shape[1], out.shape[0], out.shape[1] * 3, QImage.Format_RGB888).copy(), lum
+
+
+READ_CONTRAST = 3.5  # как у стекла виджетов (glass._readable)
+
+
+def _lum_lin(c):
+    lin = c * c * (0.55 + 0.45 * c)  # ≈ c^2.2
+    return lin[..., 0] * 0.2126 + lin[..., 1] * 0.7152 + lin[..., 2] * 0.0722
+
+
+def _readable(small, dark):
+    """Страховка читаемости, как у виджетов: стекло над очень светлым (тёмная тема) или очень тёмным (светлая)
+    мягко темнеет / светлеет — ровно настолько, чтобы текст острова читался у 90% капсулы (контраст ≥ 3.5)."""
+    fg = 0.92 if dark else 0.0123
+    limit = (fg + 0.05) / READ_CONTRAST - 0.05 if dark else READ_CONTRAST * (fg + 0.05) - 0.05
+    target = 0.05 if dark else 0.97
+    q = 90 if dark else 10
+
+    def bad(t):
+        v = float(np.percentile(_lum_lin(small + (target - small) * t), q))
+        return v > limit if dark else v < limit
+    if not bad(0.0):
+        return small
+    lo, hi = 0.0, 1.0
+    for _ in range(6):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if bad(mid) else (lo, mid)
+    return small + (target - small) * hi
 
 
 # ---------- что впереди ----------

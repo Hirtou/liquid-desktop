@@ -93,7 +93,7 @@ class Updater(QObject):
             self.retry.emit()
 
     def label(self):
-        v = self.version.lstrip("v").replace("-alpha", " alpha")
+        v = self.version.lstrip("v").replace("-alpha", " alpha").replace("-beta", " beta")
         return tr("Обновить до {}").format(v) if v else tr("Установить обновление")
 
     def set_text(self, text):
@@ -110,7 +110,7 @@ class Updater(QObject):
         if self.button is not None:
             self.button.show()
         if first:  # уведомление Windows — один раз за запуск (клик по нему — установить)
-            v = version.lstrip("v").replace("-alpha", " alpha")
+            v = version.lstrip("v").replace("-alpha", " alpha").replace("-beta", " beta")
             self.tray.showMessage(tr("Вышла новая версия {}").format(v) if v else tr("Доступно обновление"),
                                   tr("Нажми, чтобы установить. Настройки и виджеты останутся."), self.tray.icon(), 10000)
 

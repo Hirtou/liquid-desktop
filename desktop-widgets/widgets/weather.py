@@ -14,6 +14,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QFontMetricsF
 from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QVBoxLayout,
                                QWidget)
 
@@ -158,7 +159,7 @@ YA_WIND = {"n": 0, "ne": 45, "e": 90, "se": 135, "s": 180, "sw": 225, "w": 270, 
 def fetch_yandex(lat, lon, key):
     """Яндекс Погода по твоему ключу (API v2): сейчас, по часам и на 4 дня. -> данные в нашем виде или исключение."""
     url = "https://api.weather.yandex.ru/v2/forecast?" + urllib.parse.urlencode(
-        {"lat": lat, "lon": lon, "lang": "en_US" if LANG == "en" else "ru_RU", "limit": 4, "hours": "true"})
+        {"lat": lat, "lon": lon, "lang": {"en": "en_US", "uk": "uk_UA", "es": "en_US"}.get(LANG, "ru_RU"), "limit": 4, "hours": "true"})
     req = urllib.request.Request(url, headers={"X-Yandex-Weather-Key": key, "X-Yandex-API-Key": key})
     with urllib.request.urlopen(req, timeout=10) as r:
         y = json.load(r)
@@ -327,7 +328,7 @@ def fetch_owm(lat, lon, key):
     """OpenWeatherMap по твоему ключу (бесплатные «сейчас» и прогноз по 3 часа на 5 дней)."""
     def get(name):
         url = f"https://api.openweathermap.org/data/2.5/{name}?" + urllib.parse.urlencode(
-            {"lat": lat, "lon": lon, "appid": key, "units": "metric", "lang": "en" if LANG == "en" else "ru"})
+            {"lat": lat, "lon": lon, "appid": key, "units": "metric", "lang": {"en": "en", "uk": "ua", "es": "es"}.get(LANG, "ru")})
         with urllib.request.urlopen(url, timeout=10) as r:
             return json.load(r)
     cur, fc = get("weather"), get("forecast")
@@ -703,8 +704,18 @@ class WeatherWidget(DesktopWidget):
             set_place(places[labels.index(choice)])
             self.refresh_all()
 
+    def set_city(self, text):
+        """Название места — в одну строку с многоточием (длинное «Санкт-Петербург, Ленинградская область» уходило
+        за край карточки, проверка 26.11.2026); целиком — в подсказке."""
+        f = QFont(self.city.font())
+        f.setPixelSize(16)
+        f.setWeight(QFont.DemiBold)
+        width = max(40, self.card().width() - 36)
+        self.city.setToolTip(text)
+        self.city.setText(QFontMetricsF(f).elidedText(text, Qt.ElideRight, width))
+
     def refresh(self):
-        self.city.setText(self.cfg.get("city", tr("Москва")))
+        self.set_city(self.cfg.get("city", tr("Москва")))
         threading.Thread(target=self._fetch_and_show, args=(dict(self.cfg),), daemon=True).start()
 
     def _retry(self):
@@ -735,7 +746,7 @@ class WeatherWidget(DesktopWidget):
             save_now(data, now)
         except (KeyError, TypeError, ValueError, IndexError):
             pass
-        self.city.setText(data["name"])
+        self.set_city(data["name"])
         self.icon.setPixmap(icons.pixmap(icons.weather_kind(now["code"], now["is_day"]), 52))
         self.temp.setText(f"{now['temp']:+.0f}°")
         self.info.setText(now["text"].capitalize())
@@ -749,7 +760,10 @@ class WeatherWidget(DesktopWidget):
         self.show_hours(data)
 
         while self.days.count():
-            self.days.takeAt(0).widget().deleteLater()
+            old = self.days.takeAt(0).widget()
+            old.hide()  # сразу: иначе до deleteLater старые дни рисуются под новыми (как было у «Дел»)
+            old.setParent(None)
+            old.deleteLater()
         d = data["daily"]
         for i in range(1, len(d["time"])):
             day = QWidget()
@@ -773,9 +787,11 @@ class WeatherWidget(DesktopWidget):
     @staticmethod
     def _clear(lay):
         while lay.count():
-            item = lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = lay.takeAt(0).widget()  # один раз: после setParent(None) item.widget() уже None (падало)
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
     def show_stats(self, data, now):
         """Подробности: ощущается, давление, ветер (откуда и порывы), осадки сегодня, УФ, восход и закат."""

@@ -210,6 +210,10 @@ class Island(QWidget):
         self.w, self.h = Spring(H, 300, 0.84), Spring(H, 240, 0.86)
         self.bubble = Spring(0, 220, 0.72)    # 0..1 — капля второго дела (чуть перелетает — «отрывается»)
         self.want_bubble = False              # второе дело есть — капля выйдет, когда капсула свёрнута
+        self.bubble2 = Spring(0, 220, 0.72)   # 0..1 — вторая капля справа: третье дело
+        self.want_bubble2 = False
+        self.bubble2_rect = QRectF()
+        self.third = None
         self.alpha = Spring(0, 200, 1.0)      # появление / исчезновение
         self.glow = Spring(0, 120, 1.0)       # свечения вокруг больше нет; держим, чтобы не трогать логику «зовёт»
         self.flash = 0.0                      # вспышка при касании, гаснет сама
@@ -329,7 +333,8 @@ class Island(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        screen.exclude_from_capture(int(self.winId()))  # сами в свой снимок не попадаем — видно, что под нами
+        # сами в свой снимок не попадаем — видно, что под нами (или, «видно в стримах», — не прячемся)
+        self.apply_capture()
         self.grab_bg()
         if self.look["acrylic"]:
             self.bg_timer.start()
@@ -337,6 +342,7 @@ class Island(QWidget):
 
     def update_hooks(self):
         """Следить за окнами нужно только живому стеклу: остров виден и акрил включён; иначе — отписаться."""
+        # и в «видно в стримах»: стекло там из окна под островом — сменилось окно, переснять
         want = self.isVisible() and bool(self.look.get("acrylic"))
         if want and not self.win_hooks:
             self.win_hooks = screen.watch_windows(self.on_window)
@@ -374,7 +380,20 @@ class Island(QWidget):
         src["blur"], src["haze"] = skins.glass_params(src["blur"], src["haze"])
         if s["dark"]:
             src["theme"] = "dark"
+        # «Видно в стримах» — свой тумблер острова (каталог → «Остров» → «Вид»), отдельно от виджетов: остров не
+        # прячется от снимков — Discord и OBS его видят; снимать экран под собой тогда нельзя (снял бы сам себя) —
+        # стекло из окна под островом (screen.under_small), размытие, замутнение и заливка работают как обычно
+        src["shots"] = bool(settings.get("on_streams", False))
         return src
+
+    def apply_capture(self):
+        """Прятаться от снимков экрана (живое стекло) или быть видным (Discord, OBS) — по настройке."""
+        if not self.isVisible():
+            return
+        if self.look.get("shots"):
+            screen.include_in_capture(int(self.winId()))
+        else:
+            screen.exclude_from_capture(int(self.winId()))
 
     def warm_up(self):
         """Один раз нарисовать невидимо все шрифты острова: иначе первое раскрытие ждёт загрузки шрифтов (~25 мс —
@@ -405,6 +424,7 @@ class Island(QWidget):
         if not force and look == self.look and dark == DARK:
             return
         acrylic_was = self.look.get("acrylic") if self.look else None
+        shots_was = self.look.get("shots") if self.look else None
         if look["skin"] != self.look.get("skin") or look["custom"] != self.look.get("custom")                 or look["glow_size"] != self.look.get("glow_size"):
             skins.apply(look["skin"], look["custom"], look["glow_size"])
             # синий острова: у Liquid — свой, как был; у остальных тем — акцент темы
@@ -421,11 +441,15 @@ class Island(QWidget):
                 self.bg = None
         elif look["acrylic"] and self.isVisible():
             self.grab_bg()  # новое размытие — сразу
+        if look["shots"] != shots_was:
+            self.apply_capture()
         self.update_hooks()
         self.repaint_area()
 
     def set_line(self, on):
         settings.set("line", bool(on))
+        if not on:
+            self.call_hidden = False  # из линии — и звонок снова капсулой
         self.hover = False
         self.peek_until = 0
         self.retarget()
@@ -446,13 +470,12 @@ class Island(QWidget):
     def after_screenshot(self):
         if time.monotonic() < self.snap_until - 0.05:  # нажали ещё раз — ждём дальше
             return
-        if self.isVisible():
-            screen.exclude_from_capture(int(self.winId()))
+        self.apply_capture()  # «видно в стримах» — так и остаёмся видны
 
     def grab_bg(self):
         look = self.look
         # размытие — как у виджетов: у них копия экрана меньше в 4 раза, у нас в 6 — радиус в 1.5 раза меньше
-        radius = round(max(0, min(10, look["blur"])) * 2 / 3)
+        radius = max(0, min(10, look["blur"])) * 2 / 3  # как в 0.4.4 (кривую 26.11 убрали: размытие было еле видно)
         haze, theme, prev = look["haze"], look["theme"], self.auto_dark
         if self.bg_busy:  # прошлый снимок ещё считается — снять сразу после него
             self.bg_again = True
@@ -460,9 +483,11 @@ class Island(QWidget):
         if not self.isVisible() or time.monotonic() < self.snap_until or not look.get("acrylic"):
             return
         # остров обязан быть невидим своему же снимку: иначе он снимает сам себя и с каждым кадром темнеет
-        # («то прозрачный, то нет»). Не вышло спрятаться — пробуем ещё раз; пока нет — ровная заливка без снимка
+        # («то прозрачный, то нет»). Не вышло спрятаться — пробуем ещё раз; пока нет — ровная заливка без снимка.
+        # «Видно в стримах» — экран не снимаем вовсе, стекло из обоев (wall)
         hwnd = int(self.winId())
-        if not screen.excluded(hwnd) and not screen.exclude_from_capture(hwnd):
+        wall = bool(look.get("shots"))
+        if not wall and not screen.excluded(hwnd) and not screen.exclude_from_capture(hwnd):
             if self.bg is not None:
                 self.bg = None
                 self.bg_gen += 1
@@ -475,8 +500,9 @@ class Island(QWidget):
 
         def work():
             try:
-                img = screen.frosted(*rect, radius=radius, haze=haze, theme=theme, prev_dark=prev)
-            except Exception:
+                img = screen.frosted(*rect, radius=radius, haze=haze, theme=theme, prev_dark=prev, wallpaper=wall)
+            except Exception as _err:
+                applog.error("island.grab_bg.work", _err)
                 img = None
             try:
                 self.bg_ready.emit(img)
@@ -497,7 +523,9 @@ class Island(QWidget):
                 return  # окно не там, где остров
         self.bg_timer.setInterval(700)
         now = time.monotonic()
-        if now - self.bg_kicked > 0.04:  # окно тащат — не чаще ~25 раз в секунду
+        # окно тащат — не чаще ~25 раз в секунду; в «видно в стримах» снимок окна под островом (PrintWindow)
+        # дороже (~30 мс) — не чаще 5 раз в секунду, иначе перетаскивание окна ело до 70% ядра
+        if now - self.bg_kicked > (0.2 if self.look.get("shots") else 0.04):
             self.bg_kicked = now
             self.grab_bg()
         self.bg_follow0.start()
@@ -531,7 +559,9 @@ class Island(QWidget):
         на месте острова — чёрный прямоугольник. Стекло тогда снимает этот чёрный и больше не меняется. Настоящий
         экран целиком чёрным (до нуля) под островом почти не бывает: 2 таких снимка подряд — заново включить
         невидимость, не помогло (5 подряд) — пересоздать окно спрятав и показав его. -> True, если снимок плохой."""
-        if lum > 0.0:
+        if lum > 0.0 or self.look.get("shots"):
+            # «видно в стримах»: экран не снимаем, прятаться не от чего — чёрное под островом это просто чёрное
+            # окно (видео, терминал); иначе остров дёргал невидимость и пересоздавал окно каждые пару секунд
             self.black_grabs = 0
             return False
         self.black_grabs += 1
@@ -688,13 +718,22 @@ class Island(QWidget):
             img = cb.image()
             if img.isNull():
                 return
+            if self.clip_same(("img", img.size().toTuple(), bytes(img.scaled(16, 16).constBits()))):
+                return
             shot = time.monotonic() < self.snap_until  # только что жали PrtSc
             self.show_toast("clip", 2.4, text=tr("Снимок экрана") if shot else tr("Картинка"),
                             thumb=img.scaled(96, 96, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
         elif md.hasText():
             text = " ".join(md.text().split())
-            if text:
+            if text and not self.clip_same(("text", text)):
                 self.show_toast("clip", 2.0, text="" if secret else text, thumb=None)
+
+    def clip_same(self, sig):
+        """В буфере то же, что уже показали? Программа при закрытии своего окна кладёт в буфер скопированное
+        ещё раз (отдаёт данные насовсем) — буфер «меняется», а нового ничего нет: «скопировано» не показываем."""
+        same = sig == getattr(self, "clip_sig", None)
+        self.clip_sig = sig
+        return same
 
     def wheelEvent(self, event):
         """Колесо над островом — громкость."""
@@ -806,6 +845,8 @@ class Island(QWidget):
         else:
             first = kinds[0]
         rest = [k for k in kinds if k not in (first, "toast")]
+        # третье дело — второй каплей справа (тестер: «много программ — видны только две»)
+        self.third = rest[1] if len(rest) > 1 else None
         return first, (rest[0] if rest else None)
 
     def expanded(self):
@@ -819,8 +860,9 @@ class Island(QWidget):
     def line_mode(self, first):
         """Свёрнуть в линию сейчас? Включено в настройках, мышь не над островом, и нет ничего важного:
         всплывашки, звонка, вопроса помощника, дозвеневшего таймера."""
+        # звонок сам в линию не прячется — но если его смахнули вверх (call_hidden), прячется до конца звонка
         return bool(settings.get("line", False)) and not self.expanded() and first != "toast" \
-            and first != "call" and not self.calling()
+            and (first != "call" or getattr(self, "call_hidden", False)) and not self.calling()
 
     def draw_line(self, p, r, big):
         """У линии содержимого нет — только сама полоска (её рисует paintEvent)."""
@@ -840,12 +882,15 @@ class Island(QWidget):
 
     def retarget(self):
         first, second = self.primary()
+        if self.state_of("call") is None:
+            self.call_hidden = False  # звонок кончился — следующий снова покажется капсулой
         if first is None:
             view = None
             self.alpha.set(0)
             self.w.set(H)
             self.h.set(H)
             self.want_bubble = False
+            self.want_bubble2 = False
             self.place_bubble()
             self.glow.set(0)
         else:
@@ -875,6 +920,8 @@ class Island(QWidget):
             self.h.set(th)
             self.alpha.set(1)
             self.want_bubble = bool(second) and th <= H and view[0] != "line"
+            # вторая капля — только если ряд «капсула + две капли» влезает в окно острова
+            self.want_bubble2 = bool(self.third) and self.want_bubble and tw + 2 * (H + GAP) <= WIN_W - 24
             self.place_bubble()
             self.glow.set(1 if (view[1] is True) or self.calling() else 0)
         if view != self.view:
@@ -885,7 +932,7 @@ class Island(QWidget):
                 self.old_view, self.fade = None, 0.0
             self.view = view
         if first is not None or self.isVisible():
-            if any(s.x != s.target for s in (self.w, self.h, self.bubble, self.alpha, self.glow)) \
+            if any(s.x != s.target for s in (self.w, self.h, self.bubble, self.bubble2, self.alpha, self.glow)) \
                     or self.fade < 1:
                 self.go_vsync()  # пошло движение — сразу кадр в кадр с монитором
             elif not self.anim.isActive() and not self.vsync.running:
@@ -910,6 +957,14 @@ class Island(QWidget):
         elif self.bubble.target != 0:
             self.bubble.k, self.bubble.zeta = 900, 1.0  # прячется быстро и без перелёта
             self.bubble.set(0)
+        # вторая капля — следом за первой
+        if self.want_bubble2:
+            if self.h.x <= H + 3 and self.bubble2.target != 1 and self.bubble.x > 0.5:
+                self.bubble2.k, self.bubble2.zeta = 220, 0.72
+                self.bubble2.set(1)
+        elif self.bubble2.target != 0:
+            self.bubble2.k, self.bubble2.zeta = 900, 1.0
+            self.bubble2.set(0)
 
     def repaint_area(self):
         """Перерисовать только место вокруг капсулы (со свечением) и где она была в прошлый раз:
@@ -942,7 +997,7 @@ class Island(QWidget):
         dt = min(1 / 30, now - self.last_step)
         self.last_step = now
         moving = False
-        for s in (self.w, self.h, self.bubble, self.alpha, self.glow):
+        for s in (self.w, self.h, self.bubble, self.bubble2, self.alpha, self.glow):
             moving = s.step(dt) or moving
         if self.fade < 1:
             self.fade = min(1.0, self.fade + dt / 0.32)
@@ -954,9 +1009,9 @@ class Island(QWidget):
             self.peek_until = 0
             self.peek_kind = None
             self.retarget()
-        if self.want_bubble and self.bubble.target == 0:
-            self.place_bubble()  # карточка свернулась — теперь капле можно выйти
-            moving = moving or self.bubble.x != self.bubble.target
+        if (self.want_bubble and self.bubble.target == 0) or (self.want_bubble2 and self.bubble2.target == 0):
+            self.place_bubble()  # карточка свернулась (или вышла первая капля) — теперь капле можно выйти
+            moving = moving or self.bubble.x != self.bubble.target or self.bubble2.x != self.bubble2.target
         if self.mini_until and now >= self.mini_until:  # подсказка о треке — обратно в капсулу
             self.mini_until = 0
             self.retarget()
@@ -992,27 +1047,31 @@ class Island(QWidget):
 
     def shapes(self):
         """Капсула, капля второго дела и общий контур (с перемычкой, пока капля рядом)."""
-        w, h, b = self.w.x, self.h.x, max(0.0, self.bubble.x)
+        w, h, b, b2 = self.w.x, self.h.x, max(0.0, self.bubble.x), max(0.0, self.bubble2.x)
         if h < H * 0.95:  # капсула ещё (или уже) тоньше обычной — из линии / в линию: капля не торчит из полоски
-            b *= max(0.0, min(1.0, (h - H * 0.7) / (H * 0.25))) ** 2
-        key = (round(w, 2), round(h, 2), round(b, 3))
+            k = max(0.0, min(1.0, (h - H * 0.7) / (H * 0.25))) ** 2
+            b, b2 = b * k, b2 * k
+        key = (round(w, 2), round(h, 2), round(b, 3), round(b2, 3))
         if getattr(self, "_shape_key", None) == key:  # стоит на месте — тот же контур, не пересчитываем
             return self._shape
         self._shape_key = key
-        self._shape = self._shapes(w, h, b)
+        self._shape = self._shapes(w, h, b, b2)
         return self._shape
 
-    def _shapes(self, w, h, b):
+    def _shapes(self, w, h, b, b2=0.0):
         if h > H + 4:  # карточка раскрыта (или растёт) — капли нет: иначе она «прилипает» к её углу
-            b = 0.0
+            b = b2 = 0.0
         d = H * min(1.0, 0.3 + 0.7 * b) if b > 0.02 else 0.0
         gap = GAP * b
-        total = w + (gap + d if d else 0)
+        d2 = H * min(1.0, 0.3 + 0.7 * b2) if (b2 > 0.02 and d) else 0.0
+        gap2 = GAP * b2
+        total = w + (gap + d if d else 0) + (gap2 + d2 if d2 else 0)
         left = (WIN_W - total) / 2
         # линия поднимается к краю экрана (тем выше, чем тоньше остров — переход в капсулу плавный)
         lift = max(0.0, min(1.0, (H * 0.6 - h) / (H * 0.6 - LINE_H))) * (TOP - LINE_TOP)
         pill = QRectF(left, TOP - lift, w, h)
         bub = QRectF(pill.right() + gap, TOP + (H - d) / 2, d, d) if d else QRectF()
+        bub2 = QRectF(bub.right() + gap2, TOP + (H - d2) / 2, d2, d2) if d2 else QRectF()
         path = QPainterPath()
         radius = min(h / 2, 30)
         path.addRoundedRect(pill, radius, radius)
@@ -1032,7 +1091,22 @@ class Island(QWidget):
                 bridge.quadTo(QPointF(mid, cy + neck), QPointF(x1, cy + H / 2 * 0.86))
                 bridge.closeSubpath()
                 path = path.united(bridge)
-        return pill, bub, path
+        if d2:  # вторая капля и перемычка между каплями
+            drop = QPainterPath()
+            drop.addEllipse(bub2)
+            path = path.united(drop)
+            neck = (H / 2) * max(0.0, 1 - gap2 / 7.0) * 0.75
+            if neck > 0.6:
+                cy = TOP + H / 2
+                x1, x2 = bub.right() - 6, bub2.left() + 6
+                mid = (x1 + x2) / 2
+                bridge = QPainterPath(QPointF(x1, cy - d / 2 * 0.86))
+                bridge.quadTo(QPointF(mid, cy - neck), QPointF(x2, cy - d2 / 2 * 0.86))
+                bridge.lineTo(QPointF(x2, cy + d2 / 2 * 0.86))
+                bridge.quadTo(QPointF(mid, cy + neck), QPointF(x1, cy + d / 2 * 0.86))
+                bridge.closeSubpath()
+                path = path.united(bridge)
+        return pill, bub, path, bub2
 
     # ---------- мышь ----------
 
@@ -1108,10 +1182,13 @@ class Island(QWidget):
             dx, dy = pos.x() - start.x(), pos.y() - start.y()
             if dy < -SWIPE and abs(dy) > abs(dx):  # смахнули вверх — свернуть в линию
                 self.swipe_from = None
+                if self.view and self.view[0] == "call":
+                    self.call_hidden = True  # звонок — тоже в линию, раз смахнули его сами
                 self.set_line(True)
                 return
         self.hover_check(pos)
-        hot = any(r.contains(pos) for r in self.buttons.values()) or self.bubble_rect.contains(pos)
+        hot = any(r.contains(pos) for r in self.buttons.values()) or self.bubble_rect.contains(pos) \
+            or self.bubble2_rect.contains(pos)
         self.setCursor(Qt.PointingHandCursor if hot else Qt.ArrowCursor)
 
     def mousePressEvent(self, event):
@@ -1126,7 +1203,11 @@ class Island(QWidget):
             menu = QMenu()
             menu.addAction(tr("Настройки…"), self.open_settings)
             line = bool(settings.get("line", False))
-            menu.addAction(tr("Развернуть из линии") if line else tr("Свернуть в линию"), lambda: self.set_line(not line))
+            def to_line(on=not line):
+                if on and self.view and self.view[0] == "call":
+                    self.call_hidden = True  # как смах вверх: звонок тоже в линию
+                self.set_line(on)
+            menu.addAction(tr("Развернуть из линии") if line else tr("Свернуть в линию"), to_line)
             menu.addAction(tr("Выключить остров (включить — в трее)"), lambda: self.set_enabled(False))
             menu.exec(event.globalPosition().toPoint())
             return
@@ -1135,6 +1216,12 @@ class Island(QWidget):
         if not self.over_island(pos):  # ореол вокруг — не остров
             return
         kind = self.view[0] if self.view else None
+        if self.bubble2.x > 0.5 and self.bubble2_rect.contains(pos):  # вторая капля — её дело в центр
+            self.pinned = self.third
+            self.toast = None
+            self.poll()
+            self.ripple(pos, self.kind_color(self.pinned))
+            return
         if self.bubble.x > 0.5 and self.bubble_rect.contains(pos):
             self.pinned = self.primary()[1]
             self.toast = None
@@ -1160,11 +1247,11 @@ class Island(QWidget):
 
     def over_island(self, pos):
         """Мышь над самим островом (капсула, капля, кнопки, линия), а не над ореолом вокруг."""
-        pill, bub, path = self.shapes()
+        pill, bub, path, bub2 = self.shapes()
         if self.view and self.view[0] == "line":
             return QRectF(pill.left(), 0, pill.width(), pill.bottom() + 1).contains(pos)
         return (path.contains(pos) or any(r.contains(pos) for r in self.buttons.values())
-                or self.bubble_rect.contains(pos))
+                or self.bubble_rect.contains(pos) or self.bubble2_rect.contains(pos))
 
     def update_pass_through(self):
         if not self.isVisible():
@@ -1323,18 +1410,8 @@ class Island(QWidget):
             p.setOpacity(k)
             p.fillPath(path, brush)
             p.setOpacity(1.0)
-        # лёгкий блик сверху и цветной отсвет дела снизу — свет «копится» в толще стекла
+        # блика сверху больше нет — как у виджетов (ColorOS 17): объём даёт только кромка (skins.bevel ниже)
         box = path.boundingRect()
-        sheen = QLinearGradient(box.topLeft(), box.bottomLeft())
-        if DARK:  # как у виджетов: тёмное стекло — блик в верхней трети
-            sheen.setColorAt(0, QColor(255, 255, 255, 14))
-            sheen.setColorAt(0.35, QColor(255, 255, 255, 0))
-            sheen.setColorAt(1, QColor(255, 255, 255, 0))
-        else:     # светлое — светлеет книзу
-            sheen.setColorAt(0, QColor(255, 255, 255, 0))
-            sheen.setColorAt(0.45, QColor(255, 255, 255, 0))
-            sheen.setColorAt(1, QColor(255, 255, 255, 24))
-        p.fillPath(path, sheen)
         p.restore()
         # кромка: тонкий свет, ярче снизу, с оттенком дела
         glow = skins.glow_colors()
@@ -1352,6 +1429,7 @@ class Island(QWidget):
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.drawImage(QRectF(0, 0, WIN_W, WIN_H), self._glow_img)
             p.restore()
+        skins.bevel(p, path, box, DARK, 0.6, cache=False)  # объём, как у виджетов (ColorOS 17)
         rim, width = skins.rim_pen(box, DARK)  # те же числа, что у карточки виджета
         p.setPen(QPen(rim, width))
         p.setBrush(Qt.NoBrush)
@@ -1365,12 +1443,13 @@ class Island(QWidget):
         self.buttons = {}
         self.bars = {}
         self.bubble_rect = QRectF()
+        self.bubble2_rect = QRectF()
         if a <= 0.01:
             return
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
         p.setOpacity(a)
-        pill, bub, path = self.shapes()
+        pill, bub, path, bub2 = self.shapes()
         first, second = self.primary()
         now = time.monotonic()
 
@@ -1429,6 +1508,12 @@ class Island(QWidget):
             p.save()
             p.setOpacity(a * min(1.0, (bub.width() / H - 0.6) / 0.4))
             self.draw_mini(p, bub, second)
+            p.restore()
+        if bub2.width() > H * 0.6 and self.third:
+            self.bubble2_rect = bub2
+            p.save()
+            p.setOpacity(a * min(1.0, (bub2.width() / H - 0.6) / 0.4))
+            self.draw_mini(p, bub2, self.third)
             p.restore()
 
     # музыка

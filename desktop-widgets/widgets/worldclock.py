@@ -35,9 +35,20 @@ class WorldClockWidget(DesktopWidget):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.cfg.setdefault("cities", list(DEFAULT))
+        self.clean_cities()
         self.apply_shape()
         self.timer = QTimer(self, interval=5000, timeout=self.update)  # минуты меняются редко
         self.timer.start()
+
+    def clean_cities(self):
+        """Города, которых нет в списке (старые настройки, правка руками, город переименовали в обновлении), —
+        убрать: иначе отрисовка падала на каждом кадре (KeyError, проверка 26.11.2026). Пусто — города по умолчанию."""
+        got = self.cfg.get("cities")
+        good = [c for c in got if c in CITIES][:MAX] if isinstance(got, list) else []
+        if not good:
+            good = list(DEFAULT)
+        if good != got:
+            self.cfg["cities"] = good
 
     def apply_shape(self):
         # высота по числу городов — округляем до целых ячеек сетки
@@ -68,6 +79,7 @@ class WorldClockWidget(DesktopWidget):
         open_uri("ms-clock:")
 
     def paintEvent(self, event):
+        self.clean_cities()  # настройки могли поменять снаружи (импорт, правка файла)
         super().paintEvent(event)  # стекло
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)

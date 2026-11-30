@@ -9,6 +9,7 @@ import os
 import queue
 import shutil
 import threading
+import time
 from ctypes import wintypes as wt
 
 from PySide6.QtCore import QEasingCurve, QObject, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
@@ -51,6 +52,52 @@ def desktop_dir():
     return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
+def common_desktop_dir():
+    """Общий рабочий стол всех пользователей (C:/Users/Public/Desktop): туда ставят ярлыки Steam, NVIDIA App и
+    многие установщики «для всех». На столе они видны как свои, но лежат здесь — и менять их можно только админу."""
+    buf = ctypes.create_unicode_buffer(260)
+    try:
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x19, None, 0, buf) == 0 and buf.value:  # CSIDL_COMMON_DESKTOPDIRECTORY
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def _elevated_move(src, dst):
+    """Перенести файл с общего стола: без прав админа Windows не даёт — спрашиваем разрешение (окно UAC) и
+    переносим маленькой командой PowerShell от имени администратора. Ждём ответа до 2 минут. True — перенесли."""
+    import base64
+
+    def q(s):
+        return "'" + s.replace("'", "''") + "'"
+    script = f"Move-Item -LiteralPath {q(src)} -Destination {q(dst)} -Force"
+    enc = base64.b64encode(script.encode("utf-16-le")).decode()
+
+    class SEI(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wt.HWND), ("lpVerb", wt.LPCWSTR),
+                    ("lpFile", wt.LPCWSTR), ("lpParameters", wt.LPCWSTR), ("lpDirectory", wt.LPCWSTR),
+                    ("nShow", ctypes.c_int), ("hInstApp", wt.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                    ("lpClass", wt.LPCWSTR), ("hkeyClass", wt.HKEY), ("dwHotKey", wt.DWORD),
+                    ("hIcon", wt.HANDLE), ("hProcess", wt.HANDLE)]
+    sei = SEI()
+    sei.cbSize = ctypes.sizeof(SEI)
+    sei.fMask = 0x40  # SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = "powershell.exe"
+    sei.lpParameters = f"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {enc}"
+    sei.nShow = 0
+    try:
+        if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)) or not sei.hProcess:
+            return False  # отказались в окне UAC
+        ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, 120_000)
+        ctypes.windll.kernel32.CloseHandle(sei.hProcess)
+    except Exception as err:
+        applog.error("folder._elevated_move", err)
+        return False
+    return os.path.exists(dst) and not os.path.exists(src)
+
+
 def store_dir():
     """Хранилище перенесённых ярлыков — скрытая папка «.liquid-desktop» рядом с рабочим столом, на ТОМ ЖЕ диске:
     ярлык переезжает простым переименованием, файл не копируется.
@@ -82,9 +129,17 @@ def _decrypt(path):
 
 
 def on_desktop(path):
-    """Ярлык (.lnk / .url), который лежит прямо на рабочем столе пользователя — только такие переносим."""
-    return (path.lower().endswith(MOVABLE) and os.path.isfile(path)
-            and os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(desktop_dir()))
+    """То, что лежит прямо на рабочем столе пользователя: ярлык, файл или папка — такое переезжает в папку виджета
+    (со стола пропадает). Служебное (desktop.ini, скрытое и системное) не трогаем."""
+    where = os.path.normcase(os.path.dirname(os.path.abspath(path)))
+    if where not in (os.path.normcase(desktop_dir()), os.path.normcase(common_desktop_dir() or desktop_dir())):
+        return False
+    if os.path.basename(path).lower() == "desktop.ini" or not os.path.exists(path):
+        return False
+    try:
+        return not os.stat(path).st_file_attributes & (0x2 | 0x4)  # скрытый / системный
+    except OSError:
+        return False
 
 
 def _free(folder, name):
@@ -97,17 +152,32 @@ def _free(folder, name):
 
 
 def take(path, key):
-    """Ярлык со стола — в папку виджета (перемещение, не удаление). Новый путь или None (оставить ссылку)."""
+    """Ярлык, файл или папка со стола — в папку виджета (перемещение, не удаление). Новый путь или None (оставить ссылку)."""
     try:
         folder = os.path.join(store_dir(), key)
         os.makedirs(folder, exist_ok=True)
         dst = _free(folder, os.path.basename(path))
-        shutil.move(path, dst)
+        common = os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(common_desktop_dir())
+        if common:
+            # с общего стола (Steam, NVIDIA App…): сначала просто, нет прав — с разрешения администратора.
+            # Раньше такой ярлык молча оставался на столе, а в папке появлялась ссылка — выглядело как копия
+            try:
+                os.rename(path, dst)
+            except PermissionError:
+                if not _elevated_move(path, dst):
+                    applog.line(f"папка: {os.path.basename(path)} с общего стола не перенесён (нет разрешения)")
+                    return None
+        elif path.lower().endswith(MOVABLE) and os.path.isfile(path):
+            shutil.move(path, dst)
+        else:
+            # файл или папка — только переименованием на том же диске: копировать большую папку на другой диск
+            # (и стирать оригинал) не будем. Не вышло — остаётся на столе, в папке будет ссылкой
+            os.rename(path, dst)
         if not _decrypt(dst):  # ярлык зашифровался по дороге — вернуть на стол как был и оставить ссылкой
             shutil.move(dst, path)
             applog.line(f"папка: {os.path.basename(path)} зашифровался при переносе — оставлен на столе")
             return None
-        applog.line(f"папка: ярлык со стола в папку {os.path.basename(path)}")
+        applog.line(f"папка: со стола в папку {os.path.basename(path)}")
         return dst
     except Exception as err:
         applog.error("folder.take", err)
@@ -120,6 +190,8 @@ def give_back(stored, original):
         return True
     try:
         folder = os.path.dirname(original) if os.path.isdir(os.path.dirname(original)) else desktop_dir()
+        if os.path.normcase(folder) == os.path.normcase(common_desktop_dir()):
+            folder = desktop_dir()  # на общий стол без прав админа не положить — на свой, на столе он виден так же
         _decrypt(stored)
         dst = _free(folder, os.path.basename(original))
         shutil.move(stored, dst)
@@ -159,7 +231,10 @@ def _shell_icon(path, kind):
     user32.DestroyIcon.argtypes = [wt.HICON]
     sfi = _SHFILEINFOW()
     if not shell32.SHGetFileInfoW(path, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x4000):  # SHGFI_SYSICONINDEX
-        return None
+        # по пути не вышло (приложение из Microsoft Store — «shell:AppsFolder\…», особые папки, путь с
+        # переменными) — тот же вопрос через PIDL: так Windows понимает всё, что умеет открыть Проводник
+        if not _pidl_icon_index(path, sfi):
+            return None
     il = ctypes.c_void_p()
     if shell32.SHGetImageList(kind, ctypes.byref(_IID_IImageList), ctypes.byref(il)) != 0 or not il:
         return None
@@ -174,6 +249,30 @@ def _shell_icon(path, kind):
             user32.DestroyIcon(h)
         _RELEASE(vtbl[2])(il)  # SHGetImageList выдаёт список со счётчиком ссылок — вернуть
     return None if img.isNull() else img
+
+
+def _pidl_icon_index(path, sfi):
+    """Номер значка в системном списке через PIDL (SHParseDisplayName + SHGFI_PIDL). True — нашёлся."""
+    shell32, ole32 = ctypes.windll.shell32, ctypes.windll.ole32
+    shell32.SHParseDisplayName.argtypes = [wt.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                                           wt.ULONG, ctypes.POINTER(wt.ULONG)]
+    shell32.SHParseDisplayName.restype = ctypes.c_long
+    pidl = ctypes.c_void_p()
+    try:
+        if shell32.SHParseDisplayName(os.path.expandvars(path), None, ctypes.byref(pidl), 0, None) != 0 or not pidl:
+            return False
+        fn = ctypes.WINFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(_SHFILEINFOW), wt.UINT,
+                                wt.UINT)(("SHGetFileInfoW", shell32))
+        return bool(fn(pidl, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x4000 | 0x8))  # SYSICONINDEX | PIDL
+    finally:
+        if pidl:
+            ole32.CoTaskMemFree(pidl)
+
+
+def _uptime():
+    """Сколько секунд работает Windows."""
+    ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+    return ctypes.windll.kernel32.GetTickCount64() / 1000
 
 
 def _filled(img):
@@ -192,7 +291,8 @@ def _cache_name(path):
         stamp = f"{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         stamp = "-"
-    return os.path.join(CACHE, hashlib.sha1(f"{path.lower()}|{stamp}".encode("utf-8")).hexdigest()[:20] + ".png")
+    # «v2» (26.11.2026): старый кэш мог хранить пустые значки, снятые сразу после включения ПК — снять заново
+    return os.path.join(CACHE, hashlib.sha1(f"v2|{path.lower()}|{stamp}".encode("utf-8")).hexdigest()[:20] + ".png")
 
 
 class IconLoader(QObject):
@@ -202,13 +302,49 @@ class IconLoader(QObject):
     def __init__(self):
         super().__init__()
         self.images = {}      # путь -> QImage (или None — значка нет)
+        self.failed = {}      # путь -> (сколько раз не вышло, когда пробовать снова)
+        self.fresh = set()    # достали сразу после включения ПК — в кэш на диск не писали, достанем ещё раз
         self.waiting = set()
+        self.reminded = set()
+        self.reminding = None
         self.jobs = queue.Queue()
         self.thread = None
+        self.loaded.connect(self._later)  # сигнал из фонового потока — слот уже в главном
+
+    def _later(self, path):
+        """Значка нет (или он снят сразу после включения ПК) — к сроку повтора напомнить папкам перерисоваться:
+        get() из отрисовки и запустит повтор."""
+        if path in self.waiting or path in self.reminded or path == self.reminding:
+            return  # уже достаём, напоминание уже стоит или это оно само и пришло
+        if path in self.failed:
+            delay = max(0.0, self.failed[path][1] - time.monotonic())
+        elif path in self.fresh:
+            delay = max(0.0, 121 - _uptime())
+        else:
+            return
+        self.reminded.add(path)
+
+        def remind(p=path):
+            self.reminded.discard(p)
+            self.reminding = p  # своё же напоминание не ставит новое (иначе папка, которую не видно, крутила бы его)
+            try:
+                self.loaded.emit(p)
+            finally:
+                self.reminding = None
+        QTimer.singleShot(int(delay * 1000) + 50, remind)
 
     def get(self, path):
         if path in self.images:
-            return self.images[path]
+            img = self.images[path]
+            # значка не было (Проводник ещё грузился, диск спал) или он снят сразу после включения ПК
+            # (Windows тогда отдаёт пустой стандартный) — попробовать снова, а не держать серую плитку до
+            # перезапуска программы
+            again = img is None and path in self.failed and time.monotonic() >= self.failed[path][1]
+            if (again or (path in self.fresh and _uptime() > 120)) and path not in self.waiting:
+                self.fresh.discard(path)
+                self.waiting.add(path)
+                self.jobs.put(path)
+            return img
         if path not in self.waiting:
             name = _cache_name(path)
             if os.path.isfile(name):
@@ -233,10 +369,22 @@ class IconLoader(QObject):
                 img = big if big is not None and _filled(big) >= 100 else (_shell_icon(path, 2) or big)
                 if img is not None:
                     img = img.scaled(ICON_PX, ICON_PX, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    os.makedirs(CACHE, exist_ok=True)
-                    img.save(_cache_name(path))
+                    if _uptime() > 120:
+                        os.makedirs(CACHE, exist_ok=True)
+                        img.save(_cache_name(path))
+                    else:  # первые 2 минуты после включения значки бывают пустыми — на диск не пишем
+                        self.fresh.add(path)
             except Exception as err:
                 applog.error("folder.icon", err)
+            if img is None:
+                if self.images.get(path) is not None:
+                    img = self.images[path]  # повтор не удался — оставить то, что было
+                n = self.failed.get(path, (0, 0))[0] + 1
+                self.failed[path] = (n, time.monotonic() + min(300, 5 * 2 ** n))  # 10 с, 20, 40… до 5 мин
+                if n == 1:
+                    applog.line(f"папка: нет значка у {os.path.basename(path)} — попробую ещё")
+            else:
+                self.failed.pop(path, None)
             self.images[path] = img
             self.waiting.discard(path)
             try:
@@ -397,7 +545,7 @@ class FolderWidget(DesktopWidget):
             p = os.path.normpath(p)
             if p in have or p in new or len(have) + len(new) >= MAX_ITEMS:
                 continue
-            if self.takes_desktop() and on_desktop(p):  # ярлык со стола — уезжает в папку, со стола пропадает
+            if self.takes_desktop() and on_desktop(p):  # со стола — уезжает в папку, со стола пропадает
                 dst = take(p, self.key)
                 if dst is not None:
                     moved[dst] = p
@@ -512,7 +660,7 @@ class FolderWidget(DesktopWidget):
         a = menu.addAction(tr("Подписи под значками"), lambda: self.set_labels(not self.labels()))
         a.setCheckable(True)
         a.setChecked(self.labels())
-        a = menu.addAction(tr("Ярлыки со стола — переносить в папку"),
+        a = menu.addAction(tr("Со стола — переносить в папку"),
                            lambda: self.set_takes_desktop(not self.takes_desktop()))
         a.setCheckable(True)
         a.setChecked(self.takes_desktop())
@@ -573,7 +721,7 @@ class FolderWidget(DesktopWidget):
 
     # перетащить ярлыки / файлы / папки из Проводника.
     # Действие — «ссылка» (или «копия»), НИКОГДА не «перемещение»: Проводник на ответ «переместили» сам удаляет
-    # исходный файл (так он делает перенос в чужую программу), и файл пропал бы с диска. Ярлыки со стола
+    # исходный файл (так он делает перенос в чужую программу), и файл пропал бы с диска. Всё со стола
     # переносим сами (take), остальное остаётся где лежит.
     @staticmethod
     def _drop_action(event):

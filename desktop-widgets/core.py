@@ -16,7 +16,7 @@ import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QRadialGradient)
-from PySide6.QtWidgets import QApplication, QMenu, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QMenu, QWidget
 
 import glass
 import jelly
@@ -26,6 +26,36 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(ROOT, "config.json")
 
 SHADOW = 18   # поле под тень вокруг карточки
+BEVEL = True  # объёмная кромка, как у ColorOS 17 (см. bevel)
+# частота обновления акрила, пока что-то движется (мышь, окна, живые обои): 30, а с «Повышенным обновлением»
+# в «Настройках» — 120 (выбор из шести частот убран 26.11.2026: «не нужна»)
+GLASS_HZ = 30
+
+
+def glass_ms():
+    """Интервал обновления акрила в миллисекундах по выбранной частоте."""
+    return max(5, round(1000 / GLASS_HZ))
+
+
+class GlassFrame(QFrame):
+    """Карточка раздела в окне настроек (стиль QFrame#card) — с той же объёмной кромкой, что у виджетов."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, 20, 20)
+        skins.bevel(p, path, r, bool(getattr(self.window(), "dark", True)), 0.8)
+        p.end()
+
+
+def bevel(p, card, radius, dark):
+    """Объём стекла карточки — общая кромка skins.bevel (та же у острова и кнопок)."""
+    path = QPainterPath()
+    path.addRoundedRect(card, radius, radius)
+    skins.bevel(p, path, card, dark)
 RADIUS = 26   # скругление карточки
 
 # снимок экрана и рендер стекла — в фоне, чтобы окна не подтормаживали
@@ -224,7 +254,7 @@ class Activity:
         """Нажали клавишу скриншота: показать виджеты снимку (стекло замрёт, иначе оно снимет само себя)."""
         self.snap_until = time.monotonic() + SNAP_SECONDS
         for w in self.widgets():
-            if w.isVisible() and w.live:
+            if w.isVisible() and w.live and not getattr(w, "src_wpe", False):
                 glass.include_in_capture(int(w.winId()))
         QTimer.singleShot(int(SNAP_SECONDS * 1000), self.after_screenshot)
 
@@ -232,7 +262,7 @@ class Activity:
         if time.monotonic() < self.snap_until - 0.05:  # нажали ещё раз — ждём дальше
             return
         for w in self.widgets():
-            if w.isVisible() and w.live:
+            if w.isVisible() and w.live and not getattr(w, "src_wpe", False):  # «видно в стримах» — не прятать
                 glass.exclude_from_capture(int(w.winId()))
                 w.due = 0.0
 
@@ -258,10 +288,21 @@ class Activity:
         moving = idle and any(getattr(w, "streak", 0) >= 2 for w in self.widgets())  # живые обои в движении
         # живые обои в движении — 5 раз в секунду (было 10): под размытым стеклом медленные обои и так плавные,
         # а каждый такт — снимок экрана и пересчёт стекла у всех виджетов
-        rate = 250 if self.mode == "fullscreen" else 200 if moving else 200 if idle else 50
+        # живые обои в движении — по «Частоте акрила» (это и есть то, что видно глазом: под стеклом движется
+        # картинка); раньше тут были жёсткие 5 раз в секунду, и выбор частоты ничего не менял
+        rate = 250 if self.mode == "fullscreen" else glass_ms() if moving else 200 if idle else min(50, glass_ms())
+        # «Повышенное обновление» (120 Гц): стекло обновляется ПОСТОЯННО, даже когда мышь стоит и ничего не
+        # движется — фон под виджетами успевает за всем сразу. Не трогаем только игру на весь экран и виджеты,
+        # целиком закрытые окном (их не видно)
+        boost = GLASS_HZ > 60 and self.mode in ("desktop", "window")
+        if boost:
+            rate = glass_ms()
         if self.timer.interval() != rate:
             self.timer.setInterval(rate)
         groups = {}
+        # срок следующего снимка (w.due) — по точным часам: time.monotonic в Windows шагает по 15.6 мс, и стекло
+        # не обновлялось чаще 64 раз в секунду при любой «Частоте акрила» (замер 26.11.2026)
+        pnow = time.perf_counter()
         cur = wt.POINT()  # где мышь (физические пиксели): виджетам на другом мониторе она ничего не меняет
         glass.user32.GetCursorPos(ctypes.byref(cur))
         # окно впереди (физ. пиксели): виджеты, которые оно закрывает целиком, не видны — их стекло не снимаем
@@ -270,10 +311,12 @@ class Activity:
             # кому пора — и заодно тем, кому скоро (до 40% интервала, не больше 0.2 с): один снимок монитора
             # на всех, а не по одному
             if w.interval is None or not w.isVisible() or w.isMinimized() \
-                    or now < w.due - min(0.2, w.interval * 0.0004):
+                    or pnow < w.due - min(0.2, w.interval * 0.0004):
                 continue
             win, monitor = self.win_rect(w, True)
-            if self.inflight.get(monitor, 0) >= 1:
+            # снимков одного монитора в работе одновременно: при высокой «Частоте акрила» — два (пока один
+            # считает стекло, второй уже снимает экран), иначе один
+            if self.inflight.get(monitor, 0) >= (2 if GLASS_HZ >= 60 else 1):
                 continue
             # закрыт окном целиком — не видно, снимать незачем. Закрыт частью — снимаем: видимый край
             # иначе так и показывал бы то, что было под ним раньше (чёрное окно, которое уже свернули)
@@ -294,20 +337,24 @@ class Activity:
                 # пока движение не остановится (одинаковые снимки сразу возвращают редкий опрос)
                 # 20.11.2026: 125 мс давали ~10% ядра на одно стекло над живыми обоями — теперь ~3 раза в секунду:
                 # через размытие колыхание обоев почти не отличить, а процессор — вдвое свободнее
+                # 26.11.2026: частота — из «Частоты акрила» (было жёстко 300 мс ≈ 3 раза в секунду)
                 if getattr(w, "streak", 0) >= 2:
-                    interval = 300
-            w.due = now + interval / 1000
-            args, (win, monitor, *rest) = w._job()
-            groups.setdefault(monitor, []).append((w, args, glass.capture_rect(win, *rest)))
-        for monitor, items in groups.items():
+                    interval = glass_ms()
+            if boost:
+                interval = glass_ms()
+            w.due = pnow + interval / 1000
+            args, (win, monitor, inset, cw, ch, dpr, wpe) = w._job()
+            # wpe — «видно в стримах» при живых обоях: кадр из окна Wallpaper Engine, а не с экрана
+            groups.setdefault((monitor, wpe), []).append((w, args, glass.capture_rect(win, inset, cw, ch, dpr)))
+        for (monitor, wpe), items in groups.items():
             self.inflight[monitor] = self.inflight.get(monitor, 0) + 1
-            POOL.submit(self.capture_group, monitor, items)
+            POOL.submit(self.capture_group, monitor, items, wpe)
 
     @staticmethod
-    def capture_group(monitor, items):
+    def capture_group(monitor, items, wpe=False):
         """Фоновый поток: один снимок на монитор, дальше каждый виджет — своё стекло."""
         try:
-            shots = glass.capture_many(monitor, [rect for _, _, rect in items])
+            shots = (glass.capture_many_wpe if wpe else glass.capture_many)(monitor, [rect for _, _, rect in items])
         except Exception as _err:
             applog.error("core.Activity.capture_group", _err)
             shots = [None] * len(items)
@@ -342,6 +389,8 @@ class Activity:
                 for w in self.widgets():
                     if w.placed:
                         w.place()
+                    if config.section("app").get("on_screenshots") and w.isVisible():
+                        w.setup_capture()  # живые обои включили/выключили — стекло из их окна или из обоев
         mode = glass.foreground()
         refresh = False
         # Впереди сам рабочий стол (Win+D, «Свернуть все», клик по пустому столу). На «Показать рабочий стол»
@@ -402,7 +451,7 @@ class Activity:
                     if saved is not None and saved[1].size() == w.card().size():
                         w.gen += 1  # снимки, заказанные раньше (с окном в кадре), отбросятся
                         w.apply((w.gen, saved))
-                        w.due, w.same = now + 0.35, 0
+                        w.due, w.same = time.perf_counter() + 0.35, 0  # due — по точным часам (см. tick)
                     else:
                         w.due, w.same = 0.0, 0
                     w.update()
@@ -1055,7 +1104,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if self.live:
             # масштаб виджета — как лишний «dpr»: снимаем увеличенный кусок экрана, ужимаем до обычного размера
             win, monitor = glass.window_rect(int(self.winId()))
-            return args, (win, monitor, SHADOW, card.width(), card.height(), self.devicePixelRatioF() * self.scale())
+            return args, (win, monitor, SHADOW, card.width(), card.height(), self.devicePixelRatioF() * self.scale(),
+                          getattr(self, "src_wpe", False))
         return args, glass.from_wallpaper(self.screen().geometry(), self.card_on_screen())
 
     def theme_prev(self):
@@ -1118,10 +1168,16 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self.last_src = None
             self.rebuild()
             return
-        if self.flat_mode() or (app.get("on_screenshots") and not app.get("acrylic", True)):
+        # «Видно на скриншотах и в стримах»: окно не прячется от снимков (Discord, OBS, «Ножницы» его видят),
+        # поэтому снимать экран под собой нельзя (снимет само себя) — стекло из обоев, и с акрилом тоже
+        self.src_wpe = False
+        if self.flat_mode() or app.get("on_screenshots"):
             glass.include_in_capture(hwnd)
-            self.live = False
-        else:  # акрил — всегда живой: снимаем то, что под окном (для PrtSc окно на миг показывается само)
+            # живые обои: кадр — прямо из окна Wallpaper Engine (наших окон в нём нет), обновляется как живое
+            # стекло; без них — картинка обоев Windows
+            self.src_wpe = bool(app.get("on_screenshots")) and bool(activity.wpe) and not self.flat_mode()
+            self.live = self.src_wpe
+        else:  # акрил — живой: снимаем то, что под окном (для PrtSc окно на миг показывается само)
             self.live = glass.exclude_from_capture(hwnd)
         self.set_rate()
         self.last_src = None
@@ -1135,8 +1191,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             return False
         if self.keep_bottom and app.get("system_acrylic", False):
             return True
-        if app.get("acrylic", True) and not self.pinned:
-            return False  # свой акрил из снимка экрана — снимок теперь видит и живые обои
+        if not self.pinned:
+            # свой акрил / изморозь из снимка экрана — снимок теперь видит и живые обои. Без акрила при живых обоях
+            # раньше было плоское стекло (размытие и замутнение не действовали) — 26.11.2026 убрано
+            return False
         return self.keep_bottom and bool(activity.wpe) and not activity.editing
 
     def apply_backdrop(self, dark=None):
@@ -1198,7 +1256,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
 
     def snapping(self):
         """Идёт скриншот — живое стекло не снимаем (иначе снимет само себя)."""
-        return self.live and time.monotonic() < activity.snap_until
+        return self.live and not getattr(self, "src_wpe", False) and time.monotonic() < activity.snap_until
 
     def rebuild_now(self):
         """Посчитать сразу — при перетаскивании, чтобы стекло не отставало от окна."""
@@ -1238,7 +1296,11 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             # прозрачным, то матовым.
             return
         self.same = 0 if payload else self.same + 1
-        self.streak = getattr(self, "streak", 0) + 1 if payload else 0  # сколько снимков подряд фон менялся
+        # сколько снимков подряд фон менялся. Один «такой же» снимок ещё не значит, что обои встали: на высокой
+        # «Частоте акрила» соседние кадры медленных живых обоев почти не отличаются, и стекло дёргалось между
+        # частым и редким опросом. Сбрасываем только после 4 одинаковых снимков подряд
+        self.still = 0 if payload else getattr(self, "still", 0) + 1
+        self.streak = getattr(self, "streak", 0) + 1 if payload else (0 if self.still >= 4 else getattr(self, "streak", 0))
         if payload:
             self.shown_gen = gen
             self.last_src, self.glass_img, dark = payload
@@ -1270,12 +1332,12 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if not self.live or not self.isVisible():
             interval = None
         elif mode == "desktop":
-            interval = 66  # 15 кадров в секунду, пока двигается мышь (в покое — 2 в секунду, см. tick)
+            interval = glass_ms()  # по «Частоте акрила», пока двигается мышь (в покое — 2 в секунду, см. tick)
         elif mode == "window" and self.on_top():
             interval = 1000
         elif mode == "window":
             # окно впереди закрывает не всех: виджеты на другом мониторе и рядом с окном видны — их стекло живое
-            interval = 66
+            interval = glass_ms()
         else:
             interval = None
         if interval != self.interval:
@@ -1370,6 +1432,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         return self._chrome_pix
 
     def _rim(self, p, card):
+        if BEVEL:
+            bevel(p, card, RADIUS, bool(self.dark))
         # тонкая световая обводка (光感描边): чуть ярче сверху и снизу, тоньше по бокам; цвет — от темы оформления
         rim, width = skins.rim_pen(card, self.dark)
         p.setPen(QPen(rim, width))
@@ -1388,6 +1452,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         img = _GLOW_CACHE.get(key)
         M = SHADOW  # ореол помещается в поле тени вокруг карточки
         if img is None:
+            # ореолы прежних тем (в редакторе своей темы версия меняется на каждое движение ползунка) — долой,
+            # иначе копились до 64 картинок
+            for old in [k for k in _GLOW_CACHE if k[2] != skins.version]:
+                del _GLOW_CACHE[old]
             shape = QPainterPath()
             shape.addRoundedRect(QRectF(0, 0, card.width(), card.height()), RADIUS, RADIUS)
             img = skins.glow_image(shape, card.width(), card.height(), M, cols[0], cols[1], res=res)

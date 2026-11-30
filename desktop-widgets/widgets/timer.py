@@ -7,7 +7,7 @@ import time
 import winsound
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
 from core import DesktopWidget, SHADOW, config, grid
@@ -185,12 +185,18 @@ class TimerWidget(DesktopWidget):
         p.setFont(big)
         p.setPen(fg)
         p.drawText(QRectF(c.x() - R, c.y() - R * 0.4, 2 * R, R * 0.6), Qt.AlignCenter, mmss(left))
+        state = tr("готово!") if self.done_at else tr("идёт") if self.running() else tr("пауза") if "left" in self.cfg else tr("таймер")
+        # подпись внутри кольца: длинное слово (исп. «temporizador») уменьшаем, чтобы не залезало на кольцо
         small = QFont("Segoe UI")
-        small.setPixelSize(12)
+        inner = R * 1.45
+        for px in (12, 11, 10, 9):
+            small.setPixelSize(px)
+            if QFontMetricsF(small).horizontalAdvance(state) <= inner:
+                break
         p.setFont(small)
         p.setPen(dim)
-        state = tr("готово!") if self.done_at else tr("идёт") if self.running() else tr("пауза") if "left" in self.cfg else tr("таймер")
-        p.drawText(QRectF(c.x() - R, c.y() + R * 0.22, 2 * R, 18), Qt.AlignCenter, state)
+        p.drawText(QRectF(c.x() - R, c.y() + R * 0.22, 2 * R, 18), Qt.AlignCenter,
+                   QFontMetricsF(small).elidedText(state, Qt.ElideRight, inner))
 
         # кнопки: сброс, старт/пауза, +1 мин
         y = r.bottom() - 26

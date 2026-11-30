@@ -44,14 +44,24 @@ class AirWidget(DesktopWidget):
 
     def refresh(self, force=False):
         place = config.section("weather")
-        if "lat" not in place or "lon" not in place:
-            self.error = tr("Сначала выбери город в «Погоде»")
-            self.update()
-            if not getattr(self, "wait_city", False):  # город выберут позже — подхватим сами (один таймер)
-                self.wait_city = True
-                QTimer.singleShot(60 * 1000, self._city_retry)
-            return
-        where = (round(place["lat"], 3), round(place["lon"], 3))
+        if "lat" in place and "lon" in place:
+            lat, lon = place["lat"], place["lon"]
+        else:
+            # город не выбран из списка: как «Погода» и «Солнце» — ищем по названию (по умолчанию Москва). Раньше
+            # тут было «Сначала выбери город», хотя «Погода» рядом уже показывала Москву (проверка 26.11.2026).
+            # Найденное запоминаем (на все копии) — не искать заново при каждом обновлении
+            name = place.get("city") or tr("Москва")
+            hit = AirWidget.cache.get("found")
+            if not hit or hit[0] != name:
+                if not getattr(self, "finding", False):
+                    self.finding = True
+                    threading.Thread(target=self._find, args=(name,), daemon=True).start()
+                if not getattr(self, "wait_city", False):  # не нашли (нет сети) — ещё раз через минуту
+                    self.wait_city = True
+                    QTimer.singleShot(60 * 1000, self._city_retry)
+                return
+            self.found_city, lat, lon = hit[3], hit[1], hit[2]
+        where = (round(lat, 3), round(lon, 3))
         # кэш — только для того же места: сменили город в «Погоде» — сразу новый запрос (раньше 25 минут
         # показывался воздух старого города, и «Воздух» не обновлялся вместе с погодой)
         if not force and AirWidget.cache.get("where") == where and time.time() - AirWidget.cache.get("time", 0) < 25 * 60:
@@ -59,9 +69,30 @@ class AirWidget(DesktopWidget):
                 self.data, self.error = AirWidget.cache.get("data", {}), ""
                 self.update()
             return
-        if self.error.startswith(tr("Сначала")):
+        if self.error == tr("Сначала выбери город в «Погоде»"):  # целиком: в переводах «Сначала» — другое слово
             self.error = ""
-        threading.Thread(target=self._fetch, args=(place["lat"], place["lon"], where), daemon=True).start()
+        threading.Thread(target=self._fetch, args=(lat, lon, where), daemon=True).start()
+
+    def _find(self, city):
+        """Фоновый поток: координаты города по названию -> воздух там. Не нашли — подсказка выбрать город."""
+        try:
+            from widgets.weather import find_places
+            found = find_places(city)
+        except Exception as ex:
+            applog.error("air.AirWidget._find", ex)
+            found = None
+        self.finding = False
+        if not found:
+            self.error = tr("Сначала выбери город в «Погоде»")
+            try:
+                self.loaded.emit({"error": "city", "_where": None, "_keep": True})
+            except RuntimeError:
+                pass
+            return
+        f = found[0]
+        self.found_city = f["city"]
+        AirWidget.cache["found"] = (city, f["lat"], f["lon"], f["city"])
+        self._fetch(f["lat"], f["lon"], (round(f["lat"], 3), round(f["lon"], 3)))
 
     def _city_retry(self):
         self.wait_city = False
@@ -87,6 +118,9 @@ class AirWidget(DesktopWidget):
 
     def show_data(self, data):
         where = data.pop("_where", None)
+        if data.pop("_keep", False):  # город не нашёлся — подсказка уже в self.error
+            self.update()
+            return
         if "error" in data:
             self.error = tr("нет связи ({})").format(data["error"])
             QTimer.singleShot(60 * 1000, self.retry)
@@ -115,7 +149,7 @@ class AirWidget(DesktopWidget):
         w = r.right() - 16 - x
         cw = kit.chip(p, r, name, color, dark)
         kit.text(p, QRectF(x, r.top() + 14, w - cw - 6, 22), tr("Воздух"), fg, 16, "Segoe UI Semibold", elide=True)
-        place = config.section("weather").get("city", "")
+        place = config.section("weather").get("city") or getattr(self, "found_city", "") or tr("Москва")
         kit.text(p, QRectF(x, r.top() + 40, w, 18), self.error or place, kit.RED if self.error else fg, 13, "Segoe UI Semibold", elide=True)
         col = w / 3
         rows = (("pm2_5", "PM2.5"), ("pm10", "PM10"), ("nitrogen_dioxide", "NO₂"))

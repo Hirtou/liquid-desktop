@@ -18,7 +18,7 @@ EN = {"Блокбаст": "Block Blast", "Головоломка: ставь ф�
 
 
 def tr(text):
-    return EN.get(text, text) if lang.LANG == "en" else text
+    return EN.get(text, text) if lang.LANG != "ru" else text  # у мода два языка — всем, кроме русского, английский
 
 N = 8
 OVER_SECONDS = 3.0

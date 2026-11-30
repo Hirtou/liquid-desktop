@@ -74,7 +74,14 @@ def button(p, rect, label, fg, dark, color=None, size=12, tint=None):
         p.setBrush(bg)
     else:
         p.setBrush(QColor(255, 255, 255, 30 if dark else 140))
-    p.drawRoundedRect(rect, min(rect.height(), rect.width()) / 2, min(rect.height(), rect.width()) / 2)
+    rad = min(rect.height(), rect.width()) / 2
+    p.drawRoundedRect(rect, rad, rad)
+    if color is None:  # стеклянная — с объёмной кромкой, как карточка (цветная — сплошная, как в шторке)
+        import skins
+        from PySide6.QtGui import QPainterPath
+        pill = QPainterPath()
+        pill.addRoundedRect(QRectF(rect), rad, rad)
+        skins.bevel(p, pill, QRectF(rect), dark, 0.4)
     ink = QColor("white") if color is not None else \
         (QColor(tint).lighter(130) if dark else QColor(tint).darker(170)) if tint is not None else fg
     text(p, rect, label, ink, size, "Segoe UI Semibold", Qt.AlignCenter)
@@ -115,11 +122,29 @@ def ring(p, center, radius, frac, color, track, width=12, color2=None):
         p.drawArc(box, 90 * 16, int(-min(1.0, frac) * 360 * 16))
 
 
+def bead(p, rect, dark, color=None):
+    """Круглая кнопка, как в шторке ColorOS 17: ровный светлый полупрозрачный круг (с цветом — сплошной),
+    тонкая кромка светится по диагонали — ярче слева сверху и справа снизу."""
+    from PySide6.QtGui import QLinearGradient
+    rect = QRectF(rect)
+    p.save()
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color) if color is not None else QColor(255, 255, 255, 42 if dark else 150))
+    p.drawEllipse(rect)
+    rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    top = 150 if dark else 255
+    rim.setColorAt(0, QColor(255, 255, 255, top))
+    rim.setColorAt(0.5, QColor(255, 255, 255, top // 6))
+    rim.setColorAt(1, QColor(255, 255, 255, top // 2))
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(rim, 1.1))
+    p.drawEllipse(rect.adjusted(0.55, 0.55, -0.55, -0.55))
+    p.restore()
+
+
 def round_button(p, rect, glyph, fg, dark, color=None):
     """Круглая стеклянная кнопка со значком, как у «Таймера»; с цветом — главная (белый значок)."""
-    p.setPen(QPen(QColor(255, 255, 255, 70 if dark else 170), 1))
-    p.setBrush(color if color is not None else QColor(255, 255, 255, 30 if dark else 140))
-    p.drawEllipse(rect)
+    bead(p, rect, dark, color)
     draw_glyph(p, glyph, rect.center(), QColor("white") if color is not None else fg)
 
 

@@ -1,4 +1,4 @@
-"""Язык острова: русский (как написано в коде) или английский (lang_en.json рядом).
+"""Язык острова: русский (как написано в коде) или перевод — lang_<код>.json рядом (en, uk, es).
 
 Свой выбор — в настройках острова («Язык»), хранится в config.json острова -> "lang"; не выбран — как у виджетов
 (их config.json -> app.lang). Читается один раз при запуске, поэтому смена языка = перезапуск острова.
@@ -19,7 +19,7 @@ def find_widgets_dir():
     return os.path.join(parent, "desktop-widgets")
 
 
-LANGS = (("ru", "Русский"), ("en", "English"))
+LANGS = (("ru", "Русский"), ("en", "English"), ("uk", "Українська"), ("es", "Español"))
 
 
 def _load(path):
@@ -37,8 +37,12 @@ def system_lang():
         primary = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF
     except Exception:
         return "ru"
-    # ru, uk, be, kk, ky, uz, tg
-    return "ru" if primary in (0x19, 0x22, 0x23, 0x3F, 0x40, 0x43, 0x28) else "en"
+    if primary == 0x22:  # украинский
+        return "uk"
+    if primary == 0x0A:  # испанский
+        return "es"
+    # ru, be, kk, ky, uz, tg
+    return "ru" if primary in (0x19, 0x23, 0x3F, 0x40, 0x43, 0x28) else "en"
 
 
 def _read_lang():
@@ -50,7 +54,7 @@ def _read_lang():
 
 
 LANG = _read_lang()
-EN = _load(os.path.join(ROOT, "lang_en.json")) if LANG == "en" else {}
+EN = _load(os.path.join(ROOT, f"lang_{LANG}.json")) if LANG != "ru" and LANG in dict(LANGS) else {}
 
 
 def tr(text):
