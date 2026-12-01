@@ -345,7 +345,10 @@ class Activity:
             w.due = pnow + interval / 1000
             args, (win, monitor, inset, cw, ch, dpr, wpe) = w._job()
             # wpe — «видно в стримах» при живых обоях: кадр из окна Wallpaper Engine, а не с экрана
-            groups.setdefault((monitor, wpe), []).append((w, args, glass.capture_rect(win, inset, cw, ch, dpr)))
+            # из окна живых обоев кадра может не быть (Wallpaper Engine запущен, но обои на этом мониторе — обычные,
+            # или он на паузе) — тогда стекло из картинки обоев Windows; где она на экране — узнаём здесь, в главном потоке
+            fb = (w.screen().geometry(), w.card_on_screen()) if wpe else None
+            groups.setdefault((monitor, wpe), []).append((w, args, glass.capture_rect(win, inset, cw, ch, dpr), fb))
         for (monitor, wpe), items in groups.items():
             self.inflight[monitor] = self.inflight.get(monitor, 0) + 1
             POOL.submit(self.capture_group, monitor, items, wpe)
@@ -354,12 +357,17 @@ class Activity:
     def capture_group(monitor, items, wpe=False):
         """Фоновый поток: один снимок на монитор, дальше каждый виджет — своё стекло."""
         try:
-            shots = (glass.capture_many_wpe if wpe else glass.capture_many)(monitor, [rect for _, _, rect in items])
+            shots = (glass.capture_many_wpe if wpe else glass.capture_many)(monitor, [it[2] for it in items])
         except Exception as _err:
             applog.error("core.Activity.capture_group", _err)
             shots = [None] * len(items)
         try:
-            for (w, args, _), src in zip(items, shots):
+            for (w, args, _, fb), src in zip(items, shots):
+                if src is None and fb is not None:  # 01.12.2026: без этого стекло пропадало совсем
+                    try:
+                        src = glass.from_wallpaper(*fb)
+                    except Exception as _err:
+                        applog.error("core.Activity.capture_group.wallpaper", _err)
                 w._deliver(DesktopWidget._render(args, src))
         finally:
             activity.inflight[monitor] -= 1
@@ -1104,6 +1112,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if self.live:
             # масштаб виджета — как лишний «dpr»: снимаем увеличенный кусок экрана, ужимаем до обычного размера
             win, monitor = glass.window_rect(int(self.winId()))
+            # кадр из живых обоев может не прийти — запасной: картинка обоев Windows (см. _compute)
+            self._fb = (self.screen().geometry(), self.card_on_screen()) if getattr(self, "src_wpe", False) else None
             return args, (win, monitor, SHADOW, card.width(), card.height(), self.devicePixelRatioF() * self.scale(),
                           getattr(self, "src_wpe", False))
         return args, glass.from_wallpaper(self.screen().geometry(), self.card_on_screen())
@@ -1133,9 +1143,11 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         return gen, None
 
     @staticmethod
-    def _compute(args, how):
+    def _compute(args, how, fb=None):
         try:
             src = glass.capture(*how) if isinstance(how, tuple) else how
+            if src is None and fb is not None:
+                src = glass.from_wallpaper(*fb)
         except Exception as _err:
             applog.error("core.DesktopWidget._compute", _err)
             src = None
@@ -1264,10 +1276,11 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             if self.flat_mode():  # сплошное стекло (окно настроек, изморозь) от места не зависит
                 self.update_flat()
                 return
-            self.apply(self._compute(*self._job()))
+            job = self._job()
+            self.apply(self._compute(*job, getattr(self, "_fb", None)))
 
     def _work(self, args, how):
-        self._deliver(self._compute(args, how))
+        self._deliver(self._compute(args, how, getattr(self, "_fb", None)))
 
     def _deliver(self, result):
         """Из фонового потока — в окно (сигнал сам перейдёт в главный поток)."""

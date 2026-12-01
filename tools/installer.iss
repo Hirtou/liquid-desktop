@@ -10,8 +10,8 @@
 [Setup]
 AppId={{8F3B2C61-4E0A-4B7D-9A55-6C1E2D7F4A10}
 AppName=Liquid Desktop
-AppVersion=0.5.0 beta ({#Build})
-AppVerName=Liquid Desktop 0.5.0 beta
+AppVersion=0.5.1 beta ({#Build})
+AppVerName=Liquid Desktop 0.5.1 beta
 AppPublisher=Hirtou
 AppPublisherURL=https://github.com/Hirtou/liquid-desktop
 AppCopyright=(c) 2026 Hirtou - https://github.com/Hirtou
