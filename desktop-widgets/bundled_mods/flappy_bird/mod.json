@@ -1,0 +1,17 @@
+{
+  "id": "flappy_bird",
+  "name": "Flappy Bird",
+  "name_en": "Aleteo",
+  "description": "Pajarito que salta: 5 mundos, obstáculos, skins, sonido y poderes",
+  "description_en": "Flappy bird game: 5 worlds, obstacles, skins, sound and power-ups",
+  "description_ru": "Прыгающая птичка: 5 миров, препятствия, скины, звук и бонусы",
+  "description_uk": "Пташка, що стрибає: 5 світів, перешкоди, скіни, звук і бонуси",
+  "author": "Sleza",
+  "author_url": "",
+  "version": "2.0.0",
+  "api": 1,
+  "type": "widget",
+  "entry": "widget.py",
+  "class": "AleteoWidget",
+  "tile": ["#69B7F5", "#7A3CF0"]
+}

@@ -1,6 +1,7 @@
 """Прогресс: сколько прошло от года (кольцо), дня, недели и месяца. Считается без интернета."""
 from lang import tr
 import calendar
+import time
 from datetime import datetime
 
 from PySide6.QtCore import QRectF, Qt, QTimer
@@ -38,8 +39,10 @@ class ProgressWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        # цифры меняются раз в минуту (таймер) — до этого стекло кладётся под готовую картинку (core.paint_layer)
+        self.paint_layer((self.shape(), int(time.time() // 60)), self._content)
+
+    def _content(self, p):
         r = QRectF(self.card())
         fg, dim, track = kit.ink(self)
         dark = bool(self.dark)

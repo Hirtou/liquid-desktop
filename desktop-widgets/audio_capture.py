@@ -123,6 +123,10 @@ class Spectrum:
             self.rate = rate
         client.Start()
         checked = time.monotonic()
+        # смена устройства — по номеру устройства по умолчанию: GetSpeakers каждый раз читал все его свойства
+        import comtypes
+        from pycaw.utils import CLSID_MMDeviceEnumerator, EDataFlow, ERole, IMMDeviceEnumerator
+        enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
         try:
             while True:
                 with self.lock:
@@ -131,8 +135,7 @@ class Spectrum:
                 now = time.monotonic()
                 if now - checked > 5:  # сменилось устройство вывода (наушники/колонки) — новый сеанс
                     checked = now
-                    cur = AudioUtilities.GetSpeakers()
-                    if getattr(cur, "_dev", cur).GetId() != dev_id:
+                    if enum.GetDefaultAudioEndpoint(EDataFlow.eRender.value, ERole.eMultimedia.value).GetId() != dev_id:
                         return
                 got = []
                 while cap.GetNextPacketSize():

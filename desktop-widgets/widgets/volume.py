@@ -19,7 +19,19 @@ class Audio:
     def refresh(self):
         try:
             from pycaw.pycaw import AudioUtilities
-            dev = AudioUtilities.GetSpeakers()
+            # раз в 5 с: то же ли устройство. GetSpeakers читает все свойства устройства (десятки вызовов COM,
+            # ~0.5% ядра у острова) — сначала только номер устройства по умолчанию, свойства — если сменилось
+            import comtypes
+            from pycaw.utils import CLSID_MMDeviceEnumerator, EDataFlow, ERole, IMMDeviceEnumerator
+            if getattr(self, "_enum", None) is None:
+                self._enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator,
+                                                       comtypes.CLSCTX_INPROC_SERVER)
+            raw = self._enum.GetDefaultAudioEndpoint(EDataFlow.eRender.value, ERole.eMultimedia.value)
+            dev_id = raw.GetId()
+            if self.endpoint is not None and dev_id == getattr(self, "_dev_id", None):
+                return
+            dev = AudioUtilities.CreateDevice(raw)
+            self._dev_id = dev_id
             self.endpoint = dev.EndpointVolume
             name = dev.FriendlyName or ""
             # «Динамики (fifine Headset)» -> «fifine Headset»
@@ -27,6 +39,7 @@ class Audio:
         except Exception as _err:
             applog.error("volume.Audio.refresh", _err)
             self.endpoint = None
+            self._enum = None
 
     def read(self):
         try:

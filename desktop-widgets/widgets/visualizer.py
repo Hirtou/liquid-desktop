@@ -12,7 +12,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 
 import skins
-from core import DesktopWidget, activity, grid
+from core import DesktopWidget, ScaledPainter, activity, grid
 from widgets import kit
 
 
@@ -165,8 +165,8 @@ class VisualizerWidget(DesktopWidget):
         title = self.track or (tr("Звук компьютера") if playing else tr("Ничего не играет"))
         artist = self.artist or ("" if self.track else tr("спектр того, что играет") if playing
                                  else tr("включи музыку или видео"))
-        cw = kit.chip(p, r, label, color, dark)
         if self.shape() == "circle":
+            cw = kit.chip(p, r, label, color, dark)
             kit.text(p, QRectF(r.left() + 18, r.top() + 14, r.width() - 36 - cw, 22), tr("Визуализатор"), fg, 16,
                      "Segoe UI Semibold", elide=True)
             area = QRectF(r.left() + 14, r.top() + 46, r.width() - 28, r.height() - 46 - 62)
@@ -177,23 +177,44 @@ class VisualizerWidget(DesktopWidget):
                      align=Qt.AlignCenter, elide=True)
             p.end()
             return
+        p.end()
         tile = QRectF(r.left() + 14, r.top() + 14, r.height() - 28, r.height() - 28)
-        self.paint_disc(p, tile, levels, a1, a2, round_=False)
         x = tile.right() + 16
         w = r.right() - 18 - x
-        head = tr("Визуализатор") if self.shape() != "bars" else tr("Спектр")  # в 2×1 рядом с плашкой — короче
-        kit.text(p, QRectF(x, r.top() + 14, w - cw, 22), head, fg, 16, "Segoe UI Semibold", elide=True)
-        kit.text(p, QRectF(x, r.top() + 42, w, 20), title, fg, 14, "Segoe UI Semibold", elide=True)
-        kit.text(p, QRectF(x, r.top() + 62, w, 16), artist, dim, 11, elide=True)
         area = QRectF(x, r.top() + 86, w, r.bottom() - 18 - (r.top() + 86))
+        cover = self.cover if self.cover is not None and not self.cover.isNull() else None
+
+        def still(q):
+            """Неподвижное: плашка, заголовок, трек, исполнитель, обложка (или плитка), дорожки столбиков."""
+            cw_ = kit.chip(q, r, label, color, dark)
+            head = tr("Визуализатор") if self.shape() != "bars" else tr("Спектр")  # в 2×1 рядом с плашкой — короче
+            kit.text(q, QRectF(x, r.top() + 14, w - cw_, 22), head, fg, 16, "Segoe UI Semibold", elide=True)
+            kit.text(q, QRectF(x, r.top() + 42, w, 20), title, fg, 14, "Segoe UI Semibold", elide=True)
+            kit.text(q, QRectF(x, r.top() + 62, w, 16), artist, dim, 11, elide=True)
+            self.paint_disc(q, tile, levels, a1, a2, round_=False, part="still")
+            if self.shape() == "wave":
+                q.setPen(QPen(track, 1))
+                q.drawLine(QPointF(area.left(), area.center().y()), QPointF(area.right(), area.center().y()))
+            else:
+                self.paint_tracks(q, area, n, track)
+        # Неподвижное — готовой картинкой (core.paint_layer), каждый кадр — только то, что пляшет.
+        # Раньше весь виджет (обложка со сглаживанием, тексты, плашка, 32 дорожки) рисовался ~30 раз в секунду:
+        # ~1 с работы главного потока за 20 с — больше всех виджетов (замер 08.12.2026)
+        self.paint_layer((self.shape(), label, title, artist, cover.cacheKey() if cover is not None else 0, n,
+                          dark, skins.version, color.rgba(), r.size().toTuple()), still)
+        p = ScaledPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        if cover is None:
+            self.paint_disc(p, tile, levels, a1, a2, round_=False, part="moving")
         if self.shape() == "wave":
-            self.paint_wave(p, area, levels, a1, a2, track)
+            self.paint_wave(p, area, levels, a1, a2, None)
         else:
-            self.paint_bars(p, area, levels, peaks, a1, a2, track)
+            self.paint_bars(p, area, levels, peaks, a1, a2, None)
         p.end()
 
-    def paint_disc(self, p, box, levels, a1, a2, round_):
-        """Обложка трека (в плитке или круге); нет обложки — плитка в цветах темы, белые столбики пляшут в такт."""
+    def paint_disc(self, p, box, levels, a1, a2, round_, part="all"):
+        """Обложка трека (в плитке или круге); нет обложки — плитка в цветах темы, белые столбики пляшут в такт.
+        part: "still" — только обложка / плитка, "moving" — только столбики, "all" — всё."""
         clip = QPainterPath()
         if round_:
             clip.addEllipse(box)
@@ -204,15 +225,19 @@ class VisualizerWidget(DesktopWidget):
             p.save()
             p.setClipPath(clip)
             side = min(cover.width(), cover.height())
-            p.drawImage(box, cover, QRectF((cover.width() - side) / 2, (cover.height() - side) / 2, side, side))
+            if part != "moving":
+                p.drawImage(box, cover, QRectF((cover.width() - side) / 2, (cover.height() - side) / 2, side, side))
             p.restore()
             return
-        grad = QLinearGradient(box.topLeft(), box.bottomLeft())
-        grad.setColorAt(0, a1.lighter(115))
-        grad.setColorAt(1, a1.darker(150))
         p.setPen(Qt.NoPen)
-        p.setBrush(grad)
-        p.drawPath(clip)
+        if part != "moving":
+            grad = QLinearGradient(box.topLeft(), box.bottomLeft())
+            grad.setColorAt(0, a1.lighter(115))
+            grad.setColorAt(1, a1.darker(150))
+            p.setBrush(grad)
+            p.drawPath(clip)
+        if part == "still":
+            return
         k = len(levels)
         vals = [float(levels[int(i * (k - 1) / 4)]) for i in range(5)]
         bw = box.width() * 0.085
@@ -222,6 +247,16 @@ class VisualizerWidget(DesktopWidget):
         for i, v in enumerate(vals):
             h = box.height() * (0.15 + 0.4 * v)
             p.drawRoundedRect(QRectF(x0 + i * (bw + gap), box.center().y() - h / 2, bw, h), bw / 2, bw / 2)
+
+    @staticmethod
+    def paint_tracks(p, r, n, track):
+        """Дорожки под столбиками (неподвижные — в готовую картинку)."""
+        gap = 3.0
+        bw = max(2.0, (r.width() - gap * (n - 1)) / n)
+        p.setPen(Qt.NoPen)
+        p.setBrush(track)
+        for i in range(n):
+            p.drawRoundedRect(QRectF(r.left() + i * (bw + gap), r.top(), bw, r.height()), bw / 2, bw / 2)
 
     def paint_bars(self, p, r, levels, peaks, a1, a2, track):
         n = len(levels)
@@ -235,8 +270,9 @@ class VisualizerWidget(DesktopWidget):
         p.setPen(Qt.NoPen)
         for i, v in enumerate(levels):
             x = r.left() + i * (bw + gap)
-            p.setBrush(track)  # дорожка — как у полосок «Системы» и «Звука»
-            p.drawRoundedRect(QRectF(x, r.top(), bw, hmax), bw / 2, bw / 2)
+            if track is not None:  # дорожка — как у полосок «Системы» и «Звука» (None — уже в картинке)
+                p.setBrush(track)
+                p.drawRoundedRect(QRectF(x, r.top(), bw, hmax), bw / 2, bw / 2)
             h = max(bw, float(v) * hmax)
             p.setBrush(grad)
             p.drawRoundedRect(QRectF(x, base - h, bw, h), bw / 2, bw / 2)
@@ -274,8 +310,9 @@ class VisualizerWidget(DesktopWidget):
         mid = r.center().y()
         amp = r.height() / 2
         xs = [r.left() + r.width() * i / (n - 1) for i in range(n)]
-        p.setPen(QPen(track, 1))
-        p.drawLine(QPointF(r.left(), mid), QPointF(r.right(), mid))
+        if track is not None:  # None — средняя линия уже в готовой картинке
+            p.setPen(QPen(track, 1))
+            p.drawLine(QPointF(r.left(), mid), QPointF(r.right(), mid))
 
         def curve(sign, k):
             path = QPainterPath(QPointF(r.left(), mid))

@@ -2,12 +2,13 @@
 
 Таймер и «Фокус» — те же, что у виджетов: их состояние лежит в config.json виджетов, остров его читает.
 Менять (пауза, +1 мин, сброс) — через сами виджеты, если они запущены (команда «cfg» в их окно-сервер):
-иначе они перезаписали бы файл своей копией. Не запущены — правим файл сами."""
+иначе они перезаписали бы файл своей копией. Не запущены — правим файл сами.
+Claude — claude_status.json виджетов (его пишет хук Claude Code)."""
+import applog
+import ipc
 import json
 import os
 import time
-
-import ipc
 
 from PySide6.QtNetwork import QLocalSocket
 
@@ -29,7 +30,6 @@ def replace_retry(tmp, path):
         except PermissionError:
             _t.sleep(0.03 * (attempt + 1))
     return False
-
 
 class Settings:
     """Свой config.json острова."""
@@ -91,13 +91,20 @@ class Widgets:
     def __init__(self):
         self.dir = settings.get("widgets_dir") or find_widgets_dir()
         self.config_path = os.path.join(self.dir, "config.json")
+        self.status_path = os.path.join(self.dir, "claude_status.json")
         self.cfg, self.cfg_mtime = {}, 0
         self.alive, self.alive_checked = False, 0.0
+        self.claude, self.claude_mtime = {}, 0
         self.alert_path = os.path.join(self.dir, "weather_alert.json")
         self.alert_mtime, self.alert_checked = 0, 0.0
 
     def section(self, name):
         """Раздел настроек виджетов (перечитываем, когда файл поменялся)."""
+        # зовут по нескольку раз за такт (4 раза в секунду) — дату файла смотрим не чаще раза в 0.5 с
+        now = time.monotonic()
+        if now - getattr(self, "_cfg_seen", -1.0) < 0.5:
+            return self.cfg.setdefault(name, {})
+        self._cfg_seen = now
         try:
             m = os.path.getmtime(self.config_path)
         except OSError:
@@ -151,6 +158,39 @@ class Widgets:
             json.dump(data, f, ensure_ascii=False, indent=1)
         replace_retry(tmp, self.config_path)
         self.cfg, self.cfg_mtime = data, os.path.getmtime(self.config_path)
+
+    def claude_status(self):
+        try:
+            m = os.path.getmtime(self.status_path)
+        except OSError:
+            return self.claude
+        if m != self.claude_mtime:
+            try:
+                with open(self.status_path, encoding="utf-8-sig") as f:
+                    self.claude = json.load(f)
+                self.claude_mtime = m
+            except (OSError, ValueError):
+                pass
+        return self.claude
+
+    def weather_now(self):
+        """Сводка погоды от виджета «Погода» (weather_now.json) или None, если её нет или ей больше 2 часов."""
+        now = time.monotonic()
+        if now - getattr(self, "now_checked", -1e9) > 20:
+            self.now_checked = now
+            path = os.path.join(self.dir, "weather_now.json")
+            try:
+                m = os.path.getmtime(path)
+                if m != getattr(self, "now_mtime", None):
+                    with open(path, encoding="utf-8-sig") as f:
+                        self.now_data = json.load(f)
+                    self.now_mtime = m
+            except (OSError, ValueError):
+                self.now_data = None
+        snap = getattr(self, "now_data", None)
+        if not snap or time.time() - snap.get("updated", 0) > 2 * 3600:
+            return None
+        return snap
 
     def weather_alert(self):
         """Новое предупреждение «Погоды» (через N мин дождь / дождь закончится) — один раз, иначе None.
@@ -228,19 +268,36 @@ class Audio:
     def refresh(self):
         try:
             from pycaw.pycaw import AudioUtilities
-            dev = AudioUtilities.GetSpeakers()
+            # раз в 5 с: то же ли устройство. GetSpeakers читает все свойства устройства (десятки вызовов COM,
+            # ~0.5% ядра у острова) — сначала только номер устройства по умолчанию, свойства — если сменилось
+            import comtypes
+            from pycaw.utils import CLSID_MMDeviceEnumerator, EDataFlow, ERole, IMMDeviceEnumerator
+            if getattr(self, "_enum", None) is None:
+                self._enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator,
+                                                       comtypes.CLSCTX_INPROC_SERVER)
+            raw = self._enum.GetDefaultAudioEndpoint(EDataFlow.eRender.value, ERole.eMultimedia.value)
+            dev_id = raw.GetId()
+            if self.endpoint is not None and dev_id == getattr(self, "_dev_id", None):
+                return
+            dev = AudioUtilities.CreateDevice(raw)
+            self._dev_id = dev_id
             self.endpoint = dev.EndpointVolume
             name = dev.FriendlyName or ""
             # «Динамики (fifine Headset)» -> «fifine Headset»
             self.name = name[name.find("(") + 1:name.rfind(")")] if "(" in name and name.endswith(")") else name
-        except Exception:
+        except Exception as _err:
+            applog.error("bridge.Audio.refresh", _err)
             self.endpoint = None
+            self._enum = None
 
     def read(self):
         """(громкость 0..1, без звука?) или None."""
+        if self.endpoint is None:  # нет устройства вывода (наушники вынули)
+            return None
         try:
             return round(self.endpoint.GetMasterVolumeLevelScalar(), 3), bool(self.endpoint.GetMute())
-        except Exception:
+        except Exception as _err:
+            applog.error("bridge.Audio.read", _err)
             return None
 
     def set(self, v):
@@ -250,8 +307,8 @@ class Audio:
             self.endpoint.SetMasterVolumeLevelScalar(v, None)
             if v > 0 and self.endpoint.GetMute():
                 self.endpoint.SetMute(0, None)
-        except Exception:
-            pass
+        except Exception as _err:
+            applog.error("bridge.Audio.set", _err)
 
     def change(self, delta):
         try:
@@ -259,5 +316,5 @@ class Audio:
             self.endpoint.SetMasterVolumeLevelScalar(v, None)
             if v > 0 and self.endpoint.GetMute():
                 self.endpoint.SetMute(0, None)
-        except Exception:
-            pass
+        except Exception as _err:
+            applog.error("bridge.Audio.change", _err)

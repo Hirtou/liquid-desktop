@@ -256,6 +256,8 @@ class IslandPage(QWidget):
         row = 0
         self.shows = {}
         for key, text, tip in (
+                ("always", tr("Всегда показывать"), tr("Время всегда в центре острова, наведёшь — и дата; музыка и другие дела — каплями справа, "
+                                                       "клик по капле — в центр. Выкл — остров прячется, пока нечего показать.")),
                 ("weather_idle", tr("Погода"), tr("Маленькая пилюля с погодой слева от острова; клик — по часам.")),
                 ("calls", tr("Звонки"), tr("Discord, Telegram, Zoom…: время звонка, кто говорит, кнопка «сбросить».")),
                 ("notifications", tr("Уведомления"), tr("Telegram, Discord и другие: от кого и первая строка.")),
@@ -768,11 +770,13 @@ class ThemeCard(QAbstractButton):
             rg = QLinearGradient(box.topLeft(), box.bottomLeft())
             for at, c in ((0, rim[0]), (1, rim[1])):
                 c = QColor(c)
-                c.setAlpha(240 if glow is not None else 150)
+                c.setAlpha(240 if glow is not None else 150 if c.alpha() == 255 else c.alpha())
                 rg.setColorAt(at, c)
         p.setPen(QPen(rg, 1.8 if glow is not None else 1.0))
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
+        if s.get("lights"):  # гирлянда «Ёлки» — в карточке неподвижная
+            skins.paint_lights(p, box, 18, 0, spacing=20.0, size=0.75)
         # мини-виджет: кольцо акцента, время, кнопка-пилюля
         c = QPointF(ox + 50, box.center().y())
         R = 30
@@ -1200,7 +1204,11 @@ class ModsPage(QWidget):
                 self.online = []
         else:
             self.online = res
-            self.status.setText(tr("Модов в каталоге: {}").format(len(res)) if res else
+            # встроенные (уже внутри программы) в список «Каталог» не попадают — и в счёт тоже: было
+            # «Модов в каталоге: 1» рядом с «Каталог: пока пусто» (08.12.2026)
+            import mods
+            n = len([e for e in res if e["id"] not in mods.builtin()])
+            self.status.setText(tr("Модов в каталоге: {}").format(n) if n else
                                 tr("В каталоге пока нет модов — скоро появятся."))
         self.render()
 

@@ -9,6 +9,7 @@
 import applog
 from lang import tr
 import ctypes
+import json
 import os
 import threading
 import time
@@ -19,7 +20,7 @@ from functools import lru_cache
 import numpy as np
 import psutil
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtGui import QColor, QImage, QPainter
 import skins
 
 PAD = 40          # запас вокруг карточки для размытия и преломления
@@ -276,6 +277,14 @@ def cover_rect(hwnd):
     return r.left, r.top, r.right, r.bottom
 
 
+def overlay_window(hwnd):
+    """Окно-оверлей: не активируется или «инструмент» и прозрачное (слоистое) — оверлеи NVIDIA, Discord, Steam,
+    счётчики FPS. Оно может стоять «впереди» во весь монитор, но ничего не закрывает."""
+    ex = user32.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF  # GWL_EXSTYLE
+    layered = bool(ex & 0x80000)
+    return layered and bool(ex & (0x08000000 | 0x80 | 0x20))  # NOACTIVATE | TOOLWINDOW | TRANSPARENT
+
+
 def hides(cover, win, margin):
     """Окно cover закрывает карточку виджета win целиком (margin — прозрачное поле тени вокруг карточки)."""
     return cover is not None and cover[0] <= win[0] + margin and cover[1] <= win[1] + margin \
@@ -327,6 +336,8 @@ def foreground():
     if buf.value in DESKTOP_CLASSES:
         return "desktop"
     if buf.value in SHELL_CLASSES:
+        return None
+    if overlay_window(hwnd):  # прозрачный оверлей (NVIDIA, Discord, Steam) — не окно и не игра
         return None
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -505,6 +516,72 @@ def _grab_window(hwnd, x, y, w, h):
         user32.ReleaseDC(hwnd, wdc)
 
 
+_DESK = {"at": 0.0, "arr": None, "org": (0, 0), "dib": None}
+_DESK_LOCK = threading.Lock()
+_VP = ctypes.c_void_p
+DESK_MAX_AGE = 0.06  # с: один кадр стола на всех (меньше такта в 0.1 с — иначе каждый второй кадр повтор); main ставит 0.02 при «Повышенном обновлении»
+
+
+def _desk_frame():
+    """Кадр окна рабочего стола (Progman: живые обои + ярлыки, наших окон в нём нет) -> (BGRA-вид, (left, top)).
+    Обои-сцену Wallpaper Engine рисует DirectX: с DC её окна кадр чёрный, а PrintWindow всего Progman с
+    PW_RENDERFULLCONTENT отдаёт настоящую картинку (проверено 03.12.2026). Дорого (~27 мс на два монитора),
+    поэтому один кадр на всех за DESK_MAX_AGE, в одной и той же картинке (без копии в 19 МБ). Звать под _DESK_LOCK."""
+    now = time.monotonic()
+    if _DESK["arr"] is not None and now - _DESK["at"] < DESK_MAX_AGE:
+        return _DESK["arr"], _DESK["org"]
+    prog = user32.FindWindowW("Progman", None)
+    if not prog:
+        return None, (0, 0)
+    r = wt.RECT()
+    user32.GetWindowRect(prog, ctypes.byref(r))
+    w, h = r.right - r.left, r.bottom - r.top
+    if w <= 0 or h <= 0:
+        return None, (0, 0)
+    dib = _DESK["dib"]
+    if dib is None or dib[0] != (w, h):
+        if dib is not None:
+            gdi32.SelectObject(dib[1], dib[3])
+            gdi32.DeleteObject(dib[2])
+            gdi32.DeleteDC(dib[1])
+        sdc = user32.GetDC(None)
+        mdc = gdi32.CreateCompatibleDC(sdc)
+        user32.ReleaseDC(None, sdc)
+        bmi = _BMI(ctypes.sizeof(_BMI), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        bits = ctypes.c_void_p()
+        bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        old = gdi32.SelectObject(mdc, bmp)
+        view = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (h, w, 4))
+        dib = _DESK["dib"] = ((w, h), mdc, bmp, old, view)
+    pw_ = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, _VP, wt.UINT)(("PrintWindow", user32))
+    if not pw_(prog, _VP(dib[1]), 2):
+        return None, (0, 0)
+    _DESK.update(at=time.monotonic(), arr=dib[4], org=(r.left, r.top))  # «свежесть» — с конца снимка
+    return dib[4], (r.left, r.top)
+
+
+def desk_part(x, y, w, h, clip=None):
+    """Кусок кадра рабочего стола (физ. пиксели экрана) -> BGRA (h, w, 4) копия или None. clip — монитор
+    (l, t, r, b): за его краем — крайние пиксели, а не соседний монитор (кадр общий на оба, и у виджета у стыка
+    в кромке стекла была картинка с другого экрана, 03.12.2026)."""
+    with _DESK_LOCK:
+        arr, (ox, oy) = _desk_frame()
+        if arr is None:
+            return None
+        H, W = arr.shape[:2]
+        x0, y0, x1, y1 = max(0, x - ox), max(0, y - oy), min(W, x + w - ox), min(H, y + h - oy)
+        if clip is not None:
+            x0, y0 = max(x0, clip[0] - ox), max(y0, clip[1] - oy)
+            x1, y1 = min(x1, clip[2] - ox), min(y1, clip[3] - oy)
+        if x0 >= x1 or y0 >= y1:
+            return None
+        part = np.array(arr[y0:y1, x0:x1])
+    pads = ((y0 - (y - oy), (y + h - oy) - y1), (x0 - (x - ox), (x + w - ox) - x1), (0, 0))
+    if any(a or z for a, z in pads):
+        part = np.pad(part, pads, mode="edge")
+    return np.ascontiguousarray(part)
+
+
 def capture_many_wpe(monitor, rects):
     """Как capture_many, но кадр берётся из окна Wallpaper Engine, а не с экрана. Нет окна — None (тогда обои)."""
     wins = wpe_windows()
@@ -516,14 +593,31 @@ def capture_many_wpe(monitor, rects):
             out.append(None)
             continue
         h, (l, t, rr, b) = hit
-        c = (max(x, l), max(y, t), min(x + pw, rr), min(y + ph, b))
-        bgra = _grab_window(h, c[0] - l, c[1] - t, c[2] - c[0], c[3] - c[1])
+        # обои-сцены (окно WPEDesktopDX11Window) рисует DirectX — с DC окна кадр приходит чёрным (BitBlt и
+        # PrintWindow, проверено 01.12.2026). Недавно было чёрным — окно не снимаем (лишний снимок на каждый
+        # виджет каждый кадр съедал ~16% времени и душил «Повышенное обновление»), раз в 2 с — проверяем снова
+        dark = time.monotonic() - WPE_DARK["seen"] < 2.0
+        bgra = None
+        if not dark:
+            c = (max(x, l), max(y, t), min(x + pw, rr), min(y + ph, b))
+            bgra = _grab_window(h, c[0] - l, c[1] - t, c[2] - c[0], c[3] - c[1])
+            if bgra is not None and int(bgra[::7, ::7, :3].max()) < 6:
+                WPE_DARK["seen"] = time.monotonic()
+                dark, bgra = True, None
+            elif bgra is not None:
+                pads = ((c[1] - y, y + ph - c[3]), (c[0] - x, x + pw - c[2]), (0, 0))
+                if any(a or z for a, z in pads):
+                    bgra = np.pad(bgra, pads, mode="edge")
+        if dark:
+            # окно рабочего стола целиком (PrintWindow с PW_RENDERFULLCONTENT) рисует и сцену — живой кадр
+            bgra = desk_part(x, y, pw, ph, monitor)
+            if bgra is not None and int(bgra[::7, ::7, :3].max()) < 6:
+                bgra = None
+            if bgra is None:
+                DESK_FAIL["seen"] = time.monotonic()  # и так не вышло — чистый кадр стола (core.Activity.clean_frame)
         if bgra is None:
             out.append(None)
             continue
-        pads = ((c[1] - y, y + ph - c[3]), (c[0] - x, x + pw - c[2]), (0, 0))
-        if any(a or z for a, z in pads):
-            bgra = np.pad(bgra, pads, mode="edge")
         out.append(_shrink(bgra, *small_size(W, H)))
     return out
 
@@ -612,9 +706,152 @@ class Wallpaper:
 wallpaper = Wallpaper()
 
 
-def from_wallpaper(screen_geo, card):
-    """Кусок обоев под карточкой с запасом PAD (логические пиксели, QRect)."""
-    arr = wallpaper.for_screen(screen_geo.width(), screen_geo.height())
+_WPE_CFG = {"key": None, "files": {}, "at": 0.0, "exe": None}
+WPE_DARK = {"seen": 0.0}  # когда кадр из окна живых обоев последний раз пришёл чёрным (сцена на DirectX)
+DESK_FAIL = {"seen": 0.0}  # когда и снимок окна рабочего стола не дал кадра
+# Чистые кадры стола без наших окон (номер монитора -> (RGB в логических пикселях, когда снят, превью обоев)):
+# виджеты на долю секунды прячутся от снимков, кадр снимается целиком. Превью у Wallpaper Engine — только
+# середина экрана, и у крайних виджетов под стеклом был ровный цвет вместо обоев (01.12.2026)
+CLEAN = {}
+
+
+def desktop_clear(rect):
+    """На мониторе rect (l, t, r, b, физ. пиксели) не видно чужих окон — только рабочий стол (и наши окна).
+    Иначе чистый кадр снял бы игру или браузер вместо обоев. Мелочь (меньше 3% экрана) и окна-панели не в счёт."""
+    l, t, r, b = rect
+    area = max(1, (r - l) * (b - t))
+    me = os.getpid()
+    pid = wt.DWORD()
+    cls = ctypes.create_unicode_buffer(64)
+    busy = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def each(h, _):
+        if not user32.IsWindowVisible(h) or user32.IsIconic(h):
+            return True
+        user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value == me:
+            return True
+        user32.GetClassNameW(h, cls, 64)
+        if cls.value in DESKTOP_CLASSES or cls.value in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd") \
+                or cls.value.startswith("WPEDesktop"):
+            return True
+        if user32.GetWindowLongW(h, -20) & 0x80:  # WS_EX_TOOLWINDOW — остров, всплывашки
+            return True
+        cloak = wt.DWORD()
+        _dwm.DwmGetWindowAttribute(wt.HWND(h), 14, ctypes.byref(cloak), 4)
+        if cloak.value:
+            return True
+        wr = wt.RECT()
+        user32.GetWindowRect(h, ctypes.byref(wr))
+        iw = min(r, wr.right) - max(l, wr.left)
+        ih = min(b, wr.bottom) - max(t, wr.top)
+        if iw > 0 and ih > 0 and iw * ih > 0.03 * area:
+            busy.append(h)
+            return False
+        return True
+    user32.EnumWindows(each, 0)
+    return not busy
+
+
+def wpe_preview(index):
+    """Картинка-превью живых обоев Wallpaper Engine на мониторе index (из его config.json) — путь или ''.
+    Нужна, когда кадр из окна живых обоев не снимается (сцены на DirectX): стекло хотя бы в цветах обоев."""
+    try:
+        now = time.monotonic()
+        if now - _WPE_CFG["at"] > 5.0:  # процессы перебираем не чаще раза в 5 с
+            _WPE_CFG["at"] = now
+            _WPE_CFG["exe"] = next((p.info["exe"] for p in psutil.process_iter(["name", "exe"])
+                                    if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe")
+                                    and p.info["exe"]), None)
+        exe = _WPE_CFG["exe"]
+        if not exe:
+            return ""
+        cfg = os.path.join(os.path.dirname(exe), "config.json")
+        key = (cfg, os.path.getmtime(cfg))
+        if key != _WPE_CFG["key"]:
+            _WPE_CFG["key"], _WPE_CFG["files"], _WPE_CFG["fps"] = key, {}, None
+            with open(cfg, encoding="utf-8") as f:
+                data = json.load(f)
+            for user in data.values():
+                fps = user.get("general", {}).get("user", {}).get("fps") if isinstance(user, dict) else None
+                if isinstance(fps, (int, float)) and fps > 0:
+                    _WPE_CFG["fps"] = fps
+                sel = user.get("general", {}).get("wallpaperconfig", {}).get("selectedwallpapers", {}) \
+                    if isinstance(user, dict) else {}
+                for mon, v in sel.items():
+                    folder = os.path.dirname(v.get("file", "")) if isinstance(v, dict) else ""
+                    proj = os.path.join(folder, "project.json")
+                    if folder and os.path.exists(proj):
+                        with open(proj, encoding="utf-8") as f:
+                            prev = json.load(f).get("preview")
+                        if prev and os.path.exists(os.path.join(folder, prev)):
+                            _WPE_CFG["files"][mon] = os.path.join(folder, prev)
+        files = _WPE_CFG["files"]
+        return files.get(f"Monitor{index}") or next(iter(files.values()), "")
+    except Exception:
+        return ""
+
+
+def wpe_fps():
+    """Ограничение кадров в настройках Wallpaper Engine (30, 60…) или None. Чаще снимать экран под стеклом
+    смысла нет — обои между их кадрами не меняются, а снимок и сравнение стоят процессора."""
+    now = time.monotonic()
+    if now - _WPE_CFG.get("fps_at", -1e9) > 2.0:  # зовут на каждый снимок каждого виджета — файл смотрим раз в 2 с
+        _WPE_CFG["fps_at"] = now
+        wpe_preview(0)  # перечитать config.json, если он поменялся
+    return _WPE_CFG.get("fps") if _WPE_CFG.get("exe") else None
+
+
+class WpePreview(Wallpaper):
+    """Превью живых обоев, разложенное на экран как «заполнить»."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.key = (path, 0, "10")
+
+    def _build(self, w, h):
+        """Превью у Wallpaper Engine — квадрат, вырезанный из середины кадра (200×200; проверено 01.12.2026:
+        фонари на превью стоят ровно там, где в средней части экрана высотой с экран). Растянутый на весь экран,
+        он сдвигал свет (тёплые фонари попадали туда, где на экране синий снег). Поэтому квадрат — в середину
+        экрана, а по бокам — его крайние столбцы. Не квадратное превью — как обычные обои («заполнить»)."""
+        img = QImage(self.key[0])
+        if img.isNull() or abs(img.width() / max(1, img.height()) - 1) > 0.05 or w <= h:
+            return super()._build(w, h)
+        sq = to_array(img.scaled(h, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+        left = (w - h) // 2
+        out = np.empty((h, w, 3), np.uint8)
+        out[:, left:left + h] = sq
+        k = max(1, h // 25)  # сбоку — средний цвет полосы у края, сглаженный по высоте (без полос-протяжек)
+        for part, cols in ((slice(0, left), sq[:, :max(2, h // 12)]), (slice(left + h, w), sq[:, -max(2, h // 12):])):
+            col = cols.astype(np.float32).mean(axis=1)
+            pad = np.concatenate([np.repeat(col[:1], k, 0), col, np.repeat(col[-1:], k, 0)])
+            c = np.cumsum(np.concatenate([np.zeros((1, 3), np.float32), pad]), axis=0)
+            col = (c[2 * k:] - c[:-2 * k])[:h] / (2 * k)
+            out[:, part] = col[:, None, :].astype(np.uint8)
+        return out
+
+
+_wpe_prev = {}
+
+
+def from_wallpaper(screen_geo, card, index=None):
+    """Кусок обоев под карточкой с запасом PAD (логические пиксели, QRect). index — номер монитора: если
+    запущены живые обои, берём превью их обоев на этом мониторе (иначе стекло было бы в цветах обоев Windows,
+    которых под живыми не видно)."""
+    clean = CLEAN.get(index) if index is not None else None
+    if clean is not None and clean[0].shape[:2] == (screen_geo.height(), screen_geo.width()):
+        arr = clean[0]
+        return _crop(arr, card.x() - screen_geo.x() - PAD, card.y() - screen_geo.y() - PAD,
+                     card.width() + 2 * PAD, card.height() + 2 * PAD)
+    path = wpe_preview(index) if index is not None and live_wallpaper_running() else ""
+    if path:
+        if path not in _wpe_prev:
+            _wpe_prev.clear()
+            _wpe_prev[path] = WpePreview(path)
+        arr = _wpe_prev[path].for_screen(screen_geo.width(), screen_geo.height())
+    else:
+        arr = wallpaper.for_screen(screen_geo.width(), screen_geo.height())
     return _crop(arr, card.x() - screen_geo.x() - PAD, card.y() - screen_geo.y() - PAD,
                  card.width() + 2 * PAD, card.height() + 2 * PAD)
 
@@ -808,19 +1045,30 @@ def _lum(rgb):
     return lin[..., 0] * 0.2126 + lin[..., 1] * 0.7152 + lin[..., 2] * 0.0722
 
 
-def _readable(rgba, dark, under=None):
+def _pct(v, q):
+    """Перцентиль q (0..100) без интерполяции — через partition: в разы быстрее np.percentile на сотнях точек,
+    а для страховки читаемости разница в долю точки не важна."""
+    flat = v.ravel()
+    k = min(len(flat) - 1, max(0, int(round(q / 100 * (len(flat) - 1)))))
+    return float(np.partition(flat, k)[k])
+
+
+def _readable(rgba, dark, under=None, memo=None):
     """rgba (h, w, 4) uint8 — стекло; under — уменьшенный снимок того, что под ним (RGB, с полем PAD) или None.
-    Меняет rgba на месте, если тексту не хватает контраста."""
+    Плотность (альфу) меняет в rgba на месте; насколько притемнить / высветлить цвет — возвращает (0..1), это
+    делает Qt уже в готовой картинке (pull_color): поэлементная таблица по трём каналам стоила ~1 мс на кадр.
+    memo — словарь виджета: прошлая поправка. С «Повышенным обновлением» стекло считается на каждый кадр обоев,
+    фон между кадрами почти тот же — прошлую поправку проверяем одним замером вместо поиска (~12 замеров)."""
     h, w = rgba.shape[:2]
     ys = np.arange(int(h * 0.12), int(h * 0.88), 6)  # каждые 6 px — стекло размыто, этого хватает
     xs = np.arange(int(w * 0.06), int(w * 0.94), 6)
     if len(ys) == 0 or len(xs) == 0:
-        return
+        return 0.0
     s = rgba[ys[:, None], xs[None, :]].astype(np.float32) / 255
     c, a = s[..., :3], s[..., 3:4]
     amax = float(a.max())
     if amax < 0.02:
-        return
+        return 0.0
     if under is not None and amax < 0.98:
         uh, uw = under.shape[:2]
         uy = np.clip(((ys + PAD) * uh) // (h + 2 * PAD), 0, uh - 1)
@@ -834,14 +1082,26 @@ def _readable(rgba, dark, under=None):
     q = 90 if dark else 10
     lb = _lum(b)
 
-    def bad(k_alpha, t):
-        cc = c + ((0.05 if dark else 0.97) - c) * t
+    lc = _lum(c)
+
+    def value(k_alpha, t):
         aa = np.minimum(1.0, a * k_alpha)[..., 0]
-        val = float(np.percentile(_lum(cc) * aa + lb * (1 - aa), q))
+        lcc = lc if t == 0 else _lum(c + ((0.05 if dark else 0.97) - c) * t)
+        return _pct(lcc * aa + lb * (1 - aa), q)
+
+    def bad(k_alpha, t):
+        val = value(k_alpha, t)
         return val > limit if dark else val < limit
 
-    if not bad(1.0, 0.0):
-        return
+    val0 = value(1.0, 0.0)
+    if not (val0 > limit if dark else val0 < limit):
+        if memo is not None:
+            memo.clear()
+        return 0.0
+    key = (dark, h, w)
+    prev = memo.get("fix") if memo is not None else None
+    if prev and prev[0] == key and abs(prev[1] - val0) < 0.015 and abs(prev[2] - amax) < 0.02             and not bad(prev[3], prev[4]):
+        return _apply_fix(rgba, prev[3], prev[4])  # фон почти тот же — прошлая поправка ещё годится
     k_alpha = 1.0
     if amax < 0.98:  # изморозь: сперва плотнее (фон просвечивает меньше), цвет — как был
         lo, hi = 1.0, 1.0 / amax
@@ -859,14 +1119,50 @@ def _readable(rgba, dark, under=None):
             mid = (lo + hi) / 2
             lo, hi = (mid, hi) if bad(k_alpha, mid) else (lo, mid)
         t = hi
-    v = np.arange(256, dtype=np.float32)  # таблицы на 256 значений — быстрее, чем считать каждый пиксель
-    if t > 0:
-        target = 13 if dark else 247
-        lut = np.clip(v + (target - v) * t, 0, 255).astype(np.uint8)
-        rgba[..., :3] = lut[rgba[..., :3]]
+    if memo is not None:
+        memo["fix"] = (key, val0, amax, k_alpha, t)
+    return _apply_fix(rgba, k_alpha, t)
+
+
+def _apply_fix(rgba, k_alpha, t):
+    """Плотнее стекло (изморозь) — здесь; цвет — потом, в картинке (pull_color). -> t."""
     if k_alpha > 1.0:
-        lut = np.clip(v * k_alpha, 0, 255).astype(np.uint8)
+        lut = np.clip(np.arange(256, dtype=np.float32) * k_alpha, 0, 255).astype(np.uint8)
         rgba[..., 3] = lut[rgba[..., 3]]
+    return t
+
+
+def pull_color(img, dark, t):
+    """Цвет стекла — к почти чёрному (тёмная тема) или почти белому на долю t, альфа та же (SourceAtop)."""
+    if t <= 0:
+        return img
+    p = QPainter(img)
+    p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+    v = 13 if dark else 247
+    p.fillRect(img.rect(), QColor(v, v, v, max(0, min(255, round(t * 255)))))
+    p.end()
+    return img
+
+
+def _frame_rust(blurred, small, dark, w, h, radius, fill, haze, memo):
+    """Цвет акрила, увеличение, край, свет, оттенок и страховка читаемости — в Rust одним вызовом (0.4.0).
+    Раньше это были 6 отдельных шагов, половина — на numpy под GIL: 4 потока стекла мешали друг другу,
+    и с «Повышенным обновлением» виджеты получали ~9–21 кадр вместо 30."""
+    band, taps, light, alpha, Wb, Hb = _geometry(w, h, radius)
+    m, add = skins.tint_params(w, h, dark)
+    key = (dark, h, w)
+    fix = memo.get("fix") if memo is not None else None
+    prev = fix[1:] if fix and fix[0] == key else None
+    rgba, t, rec = _rust.frame(blurred, dark, float(haze_amount(haze, dark)), float(juice(haze)), Wb, Hb, w, h, PAD,
+                               band, taps[0], taps[1], taps[2], light[dark], alpha.ravel(),
+                               None if fill is None else float(fill), m, None if add is None else add.ravel(),
+                               np.ascontiguousarray(small), prev)
+    if memo is not None:
+        if rec is None:
+            memo.clear()
+        else:
+            memo["fix"] = (key,) + tuple(rec)
+    return pull_color(to_image(rgba), dark, t)
 
 
 def _render_rust(src, w, h, radius, theme, fill, blur_r, haze, prev):
@@ -876,14 +1172,16 @@ def _render_rust(src, w, h, radius, theme, fill, blur_r, haze, prev):
     blurred, lum = _blur_frac(_rust.blur_lum, small, blur_radius(blur_r))
     blurred = np.ascontiguousarray(blurred, dtype=np.float32)
     dark = theme_for(lum, prev) if theme == "auto" else theme == "dark"
+    if hasattr(_rust, "frame"):  # liquid_glass 0.4.0+: весь кадр одним вызовом без GIL
+        return _frame_rust(blurred, small, dark, w, h, radius, fill, haze, getattr(prev, "memo", None)), dark
     toned = _rust.tone(blurred, dark, float(haze_amount(haze, dark)), float(juice(haze)))
     big = _resize(toned, Wb, Hb)
-    m, add = skins.tint_params(w, h)
+    m, add = skins.tint_params(w, h, dark)
     rgba = _rust.finish(big, w, h, PAD, band, taps[0], taps[1], taps[2], light[dark], alpha.ravel(),
                         None if fill is None else float(fill), m, None if add is None else add.ravel())
     rgba = np.ascontiguousarray(rgba)
-    _readable(rgba, dark, small)
-    return to_image(rgba), dark
+    t = _readable(rgba, dark, small, getattr(prev, "memo", None))
+    return pull_color(to_image(rgba), dark, t), dark
 
 
 def render(src, w, h, radius, theme="auto", fill=None, blur_r=None, haze=None, prev=None):
@@ -937,12 +1235,12 @@ def render(src, w, h, radius, theme="auto", fill=None, blur_r=None, haze=None, p
     for ch, idx in enumerate(taps):
         rgb[band, ch] = bigf[idx, ch]
     rgb += lit[:, None]
-    skins.tint_rgb(rgb, w, h)  # оттенок темы оформления (у Liquid — нет)
+    skins.tint_rgb(rgb, w, h, dark)  # оттенок темы оформления (у Liquid — нет)
     rgba = np.empty((h, w, 4), np.uint8)
     rgba[..., :3] = np.clip(rgb, 0, 255).reshape(h, w, 3)
     rgba[..., 3] = alpha if fill is None else (alpha.astype(np.float32) * fill / 100).astype(np.uint8)
-    _readable(rgba, dark, under)
-    return to_image(rgba), dark
+    t = _readable(rgba, dark, under, getattr(prev, "memo", None))
+    return pull_color(to_image(rgba), dark, t), dark
 
 
 def render_flat(w, h, radius, dark, fill=None):
@@ -952,7 +1250,7 @@ def render_flat(w, h, radius, dark, fill=None):
     rgb = np.empty((h * w, 3), np.int16)
     rgb[:] = (58, 58, 64) if dark else (232, 232, 236)
     rgb += light[dark][:, None]
-    skins.tint_rgb(rgb, w, h)
+    skins.tint_rgb(rgb, w, h, dark)
     rgba = np.empty((h, w, 4), np.uint8)
     rgba[..., :3] = np.clip(rgb, 0, 255).reshape(h, w, 3)
     # заливка (настройка, %): 100 — сплошная матовая плитка; не задана — своя для темы
@@ -962,9 +1260,8 @@ def render_flat(w, h, radius, dark, fill=None):
 
 
 def luminance(src):
-    """Средняя яркость RGB-снимка (0..1); большой (обои) — через 4 пикселя."""
-    if src.shape[1] >= 200:
-        src = src[::4, ::4]
+    """Средняя яркость RGB-снимка (0..1); большой (обои) — через 4 пикселя, уменьшенный — через 2."""
+    src = src[::4, ::4] if src.shape[1] >= 200 else src[::2, ::2]
     m = src.reshape(-1, 3).mean(axis=0)
     return float(m[0] * 0.3 + m[1] * 0.59 + m[2] * 0.11) / 255
 
@@ -1080,6 +1377,25 @@ def live_wallpaper_running():
         if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe"):
             return True
     return False
+
+
+# «Видно в стримах» — «Только пока открыт OBS»: программы для стримов и записи экрана
+STREAM_APPS = {"obs64.exe", "obs32.exe", "obs.exe", "streamlabs obs.exe", "streamlabs desktop.exe",
+               "xsplit.core.exe", "twitchstudio.exe", "vmix.exe", "vmix64.exe"}
+_STREAM = {"at": -1e9, "on": False}
+
+
+def streaming_app_running(max_age=3.0):
+    """Запущен OBS (Streamlabs, XSplit, Twitch Studio, vMix)? Список процессов — не чаще раза в max_age секунд."""
+    now = time.monotonic()
+    if now - _STREAM["at"] > max_age:
+        _STREAM["at"] = now
+        try:
+            import psutil
+            _STREAM["on"] = any((p.info["name"] or "").lower() in STREAM_APPS for p in psutil.process_iter(["name"]))
+        except Exception:
+            pass
+    return _STREAM["on"]
 
 
 def icon_list(defview):
@@ -1209,12 +1525,18 @@ THEMES = {
     False: dict(fg="#1b1c22", dim="#565a6b", field="rgba(255,255,255,110)", track="rgba(0,0,0,30)",
                 card="rgba(255,255,255,95)", cardhover="rgba(255,255,255,140)",
                 cardline="rgba(255,255,255,170)", bubble="rgba(255,255,255,150)",
-                glow=QColor(255, 255, 255, 80)),
+                glow=QColor(255, 255, 255, 120)),  # свет за курсором (core: «凝光»)
     True: dict(fg="#f5f6fb", dim="#b6bbcd", field="rgba(255,255,255,24)", track="rgba(255,255,255,45)",
                card="rgba(255,255,255,20)", cardhover="rgba(255,255,255,34)",
                cardline="rgba(255,255,255,38)", bubble="rgba(255,255,255,30)",
-               glow=QColor(255, 255, 255, 30)),
+               glow=QColor(255, 255, 255, 78)),  # было 30 — на тёмном стекле света почти не было видно
 }
+
+
+# каталог: плитки и кнопки внутри белых панелей — лёгкий серый (белое на белом не видно, 08.12.2026)
+CATALOG_THEMES = {False: dict(THEMES[False], card="rgba(20,24,40,10)", cardhover="rgba(20,24,40,18)",
+                              cardline="rgba(20,24,40,14)"),
+                  True: THEMES[True]}
 
 
 _SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}

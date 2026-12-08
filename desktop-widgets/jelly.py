@@ -55,10 +55,10 @@ A = {
 SS = 2  # во сколько раз снимок виджета для кадров желе крупнее экрана (см. jelly_snapshot)
 
 # версии на выбор во вкладке «Моды» (карточка «Желе»): имя движка, подпись
-VERSIONS = (("mesh", "0.1"), ("affine", "0.2"))
+VERSIONS = (("affine", "0.1"), ("mesh", "0.2"))
 VERSIONS_TIP = ("Версия желе.\n"
-                "0.1 — край выпирает бугром прямо к курсору; заметнее, но тяжелее для процессора.\n"
-                "0.2 — обновление автора: вся карточка мягко тянется и перекашивается; в 2–3 раза легче и плавнее.")
+                "0.1 — обновление автора: вся карточка мягко тянется и перекашивается; в 2–3 раза легче и плавнее.\n"
+                "0.2 — край выпирает бугром прямо к курсору; заметнее, но тяжелее для процессора.")
 
 
 def engine():
@@ -195,6 +195,7 @@ class JellyMixin:
         render() того же окна внутри его перерисовки ломает рисование («Painter not active»)."""
         # снимок крупнее экрана (×SS): кадр желе — снимок с перекосом, и при пересчёте на ×1 буквы мылились;
         # из ×2 каждая точка кадра собирается из 2×2 — текст остаётся чётким
+        t1 = time.perf_counter()
         dpr = self.devicePixelRatioF() * (SS if self.devicePixelRatioF() < 2 else 1)
         pix = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
         pix.setDevicePixelRatio(dpr)
@@ -211,6 +212,8 @@ class JellyMixin:
                 c.setUpdatesEnabled(False)
         self._jelly_pix = pix
         self._jelly_snap_at = time.monotonic()
+        import core
+        core.prof("желе снимок", t1)
 
     def jelly_paint(self, painter=None):
         """Перерисовка окна, пока карточка пружинит: картинку — кусочками на изогнутую сетку. -> True, если нарисовали."""
@@ -392,6 +395,14 @@ class JellyMixin:
         return xs, ys, disp
 
     def _jelly_tick(self):
+        import core
+        t0 = time.perf_counter()
+        try:
+            self._jelly_tick_inner()
+        finally:
+            core.prof("желе такт", t0)
+
+    def _jelly_tick_inner(self):
         if engine() == "affine":
             return self._jelly_tick_affine()
         now = time.monotonic()
@@ -417,7 +428,10 @@ class JellyMixin:
             return
         if self._jelly_timer.interval() != 16:
             self._jelly_timer.setInterval(16)
-        if moving and (self._jelly_pix is None or not was or now - self._jelly_snap_at > 0.04):
+        # снимок виджета (×2, все слои) — дорогой; пока виджет тащат, содержимое почти не меняется, и снимать
+        # его 25 раз в секунду незачем — хватает ~7 (рывки при резком перетаскивании, 08.12.2026)
+        every = 0.15 if self._drag is not None else 0.04
+        if moving and (self._jelly_pix is None or not was or now - self._jelly_snap_at > every):
             self._jelly_xf = None  # снимок — обычный виджет, без изгиба
             self.jelly_snapshot()
         self._jelly_xf = True if moving else None
@@ -543,7 +557,10 @@ class JellyMixin:
                 xf = QTransform(1 + (xf.m11() - 1) * t, xf.m12() * t, xf.m21() * t, 1 + (xf.m22() - 1) * t,
                                 xf.dx() * t, xf.dy() * t)
         was = isinstance(self._jelly_xf, QTransform)
-        if moving and (self._jelly_pix is None or not was or now - self._jelly_snap_at > 0.04):
+        # снимок виджета (×2, все слои) — дорогой; пока виджет тащат, содержимое почти не меняется, и снимать
+        # его 25 раз в секунду незачем — хватает ~7 (рывки при резком перетаскивании, 08.12.2026)
+        every = 0.15 if self._drag is not None else 0.04
+        if moving and (self._jelly_pix is None or not was or now - self._jelly_snap_at > every):
             self._jelly_xf = None
             self.jelly_snapshot()
         if moving and not was:

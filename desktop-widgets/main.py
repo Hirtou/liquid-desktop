@@ -8,7 +8,23 @@ import os
 for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
+# Автозапуск двойной: задача Планировщика (сразу при входе) и запись Run (запасная, Windows запускает её позже).
+# Копия из автозапуска, которая видит, что программа уже запущена или ещё запускается, выходит здесь — до
+# загрузки Qt и numpy, за доли секунды. Раньше проверка была только через сокет, а его первая копия поднимает
+# через несколько секунд загрузки — при старте Windows вторая проскакивала, и работали две копии друг на друге.
+import ctypes as _ct  # noqa: E402
+import sys as _sys  # noqa: E402
+_EARLY = None
+if "--tray" in _sys.argv and "--cmd" not in _sys.argv and "--restart" not in _sys.argv:
+    _k = _ct.WinDLL("kernel32", use_last_error=True)
+    _k.CreateMutexW.restype = _ct.c_void_p
+    _k.CreateMutexW.argtypes = [_ct.c_void_p, _ct.c_bool, _ct.c_wchar_p]
+    _EARLY = _k.CreateMutexW(None, False, r"Local\LiquidDesktop.Widgets")
+    if _ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        _sys.exit(0)
+
 import ctypes
+import ctypes.wintypes
 import hashlib
 import json
 import sys
@@ -19,13 +35,14 @@ import winreg
 from functools import lru_cache
 
 import numpy as np
-from PySide6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QProcess, QPropertyAnimation, QRectF, Qt, QTimer,
-                            QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QPointF, QProcess, QPropertyAnimation, QRectF, Qt,
+                            QTimer, Signal)
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QIcon, QLinearGradient, QPainter,
+                           QImage, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout,
-                               QHBoxLayout, QLabel,
-                               QMenu, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QToolTip, QVBoxLayout,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QLineEdit,
+                               QMenu, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 
 import applog
@@ -36,6 +53,11 @@ import skins
 import core
 import glass
 import icons
+import page_island
+import page_mods
+import page_themes
+import page_weather
+import pagekit
 import sections
 import widgets
 from core import RADIUS, ROOT, SHADOW, DesktopWidget, activity, config
@@ -94,6 +116,75 @@ def _mix(a, b, t):
     return QColor(*(int(x + (y - x) * t) for x, y in zip(a.getRgb(), b.getRgb())))
 
 
+def frame_ms():
+    """Шаг анимаций окна по частоте монитора: на 180 Гц — 5 мс. Анимации Qt (QVariantAnimation) шагают
+    по своему таймеру ~60 раз в секунду, и на 180-герцовом мониторе каталог выглядел дёрганым."""
+    scr = QGuiApplication.primaryScreen()
+    hz = scr.refreshRate() if scr is not None else 60.0
+    return max(4, int(1000 / max(30.0, min(hz, 240.0))))
+
+
+class Tween(QObject):
+    """Плавный переход значения от start к end за duration мс по кривой — как QVariantAnimation
+    (те же setStartValue / setEndValue / start / stop, сигналы valueChanged и finished), но кадр — по частоте
+    монитора (frame_ms) и по точным часам: пропущенный кадр не замедляет анимацию."""
+
+    valueChanged = Signal(float)
+    finished = Signal()
+
+    def __init__(self, parent=None, duration=250, easingCurve=None, startValue=0.0, endValue=1.0):
+        super().__init__(parent)
+        self.duration = duration
+        self.curve = easingCurve if easingCurve is not None else QEasingCurve(QEasingCurve.Linear)
+        self.a, self.b = startValue, endValue
+        self.t0 = 0.0
+        self.timer = QTimer(self, timeout=self._tick, timerType=Qt.PreciseTimer)
+
+    def setStartValue(self, v):
+        self.a = v
+
+    def setEndValue(self, v):
+        self.b = v
+
+    def start(self):
+        self.t0 = time.perf_counter()
+        self.timer.start(frame_ms())
+        self._tick()
+
+    def stop(self):
+        self.timer.stop()
+
+    def _tick(self):
+        t = min(1.0, (time.perf_counter() - self.t0) * 1000 / max(1, self.duration))
+        self.valueChanged.emit(self.a + (self.b - self.a) * self.curve.valueForProgress(t))
+        if t >= 1.0:
+            self.timer.stop()
+            self.finished.emit()
+
+
+class SlideGhost(QWidget):
+    """Снимок страницы на месте самой страницы, пока она въезжает: сдвиг и прозрачность — одной картинкой."""
+
+    def __init__(self, page):
+        super().__init__(page.parentWidget())
+        self.pix = page.grab()
+        self.setGeometry(page.geometry())
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.opacity, self.dx = 0.0, 0
+        self.show()
+        self.raise_()
+
+    def set(self, opacity, dx):
+        self.opacity, self.dx = opacity, dx
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setOpacity(self.opacity)
+        p.drawPixmap(self.dx, 0, self.pix)
+        p.end()
+
+
 class Switch(QAbstractButton):
     """Тумблер в духе ColorOS: бегунок едет с лёгким перелётом и пружинит назад,
     в пути вытягивается каплей, цвет перетекает; при нажатии бегунок растягивается."""
@@ -106,11 +197,11 @@ class Switch(QAbstractButton):
         self.press = 0.0    # 0..1 — бегунок нажат
         curve = QEasingCurve(QEasingCurve.OutBack)
         curve.setOvershoot(2.2)
-        self.anim = QVariantAnimation(self, duration=420, easingCurve=curve)
+        self.anim = Tween(self, duration=420, easingCurve=curve)
         self.anim.valueChanged.connect(lambda v: self._set("pos_", v))
-        self.fade = QVariantAnimation(self, duration=260, easingCurve=QEasingCurve.InOutSine)
+        self.fade = Tween(self, duration=260, easingCurve=QEasingCurve(QEasingCurve.InOutSine))
         self.fade.valueChanged.connect(lambda v: self._set("color_", v))
-        self.squash = QVariantAnimation(self, duration=140, easingCurve=QEasingCurve.OutCubic)
+        self.squash = Tween(self, duration=140, easingCurve=QEasingCurve(QEasingCurve.OutCubic))
         self.squash.valueChanged.connect(lambda v: self._set("press", v))
         self.toggled.connect(self._animate)
         self.pressed.connect(lambda: self._run(self.squash, self.press, 1.0))
@@ -232,6 +323,13 @@ class TitleButton(QAbstractButton):
         c, s = QPointF(16, 16), 4.5
         if self.kind == "min":
             p.drawLine(c + QPointF(-s, 0), c + QPointF(s, 0))
+        elif self.kind == "max":  # развернуть: квадрат; окно уже развёрнуто — два квадрата (вернуть как было)
+            p.setPen(QPen(p.pen().color(), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            if self.window().isMaximized():
+                p.drawRoundedRect(QRectF(11.5, 13.5, 7.5, 7.5), 1.5, 1.5)
+                p.drawPolyline([QPointF(14, 13.5), QPointF(14, 11), QPointF(21, 11), QPointF(21, 18), QPointF(19, 18)])
+            else:
+                p.drawRoundedRect(QRectF(11.5, 11.5, 9, 9), 1.8, 1.8)
         elif self.kind == "bug":  # жучок: тельце, голова, усики и по три лапки с боков
             p.setPen(QPen(p.pen().color(), 1.4, Qt.SolidLine, Qt.RoundCap))
             p.drawEllipse(QRectF(12.2, 13.2, 7.6, 9.4))
@@ -320,6 +418,27 @@ class WarnChip(QWidget):
         p.drawText(QRectF(29, 0, self.width() - 34, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text)
 
 
+def ctl_colors(dark, hover=False):
+    """Обводка и заливка кнопок-капсул и переключателей. В светлом окне — лёгкий серый, как в ColorOS: белые
+    кнопки на белых панелях не было видно («каталог проверь», 08.12.2026)."""
+    if dark:
+        return QColor(255, 255, 255, 60), QColor(255, 255, 255, 45 if hover else 25)
+    return QColor(20, 24, 40, 22), QColor(20, 24, 40, 22 if hover else 12)
+
+
+# светлое окно каталога: серый фон, белые панели, серые поля — как в светлой ColorOS
+LIGHT_EXTRA = """
+QFrame#card {{ background: rgba(255,255,255,228); border: 1px solid rgba(255,255,255,255); }}
+QFrame#card:hover {{ background: rgba(255,255,255,238); }}
+QFrame#tile {{ background: rgba(20,24,40,10); border: 1px solid rgba(20,24,40,12); }}
+QLineEdit {{ background: rgba(20,24,40,14); }}
+QSlider::groove:horizontal {{ height: 4px; background: rgba(20,24,40,30); border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; background: white;
+                             border: 1px solid rgba(20,24,40,40); }}
+"""
+
+
 class PillButton(QAbstractButton):
     """Стеклянная кнопка-капсула с текстом."""
 
@@ -346,8 +465,9 @@ class PillButton(QAbstractButton):
         dark = bool(self.window().dark)
         hover = self.underMouse()
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(QColor(255, 255, 255, 60 if dark else 170), 1))
-        p.setBrush(QColor(255, 255, 255, (45 if hover else 25) if dark else (190 if hover else 130)))
+        pen, brush = ctl_colors(dark, hover)
+        p.setPen(QPen(pen, 1))
+        p.setBrush(brush)
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         pill = QPainterPath()
         pill.addRoundedRect(r, r.height() / 2, r.height() / 2)
@@ -411,7 +531,7 @@ class Segmented(QWidget):
         self.speed = [0.0, 0.0]
         self.goal = list(self.edges)
         self.stiff = [520.0, 520.0]
-        self.tick = QTimer(self, interval=8, timeout=self.step)
+        self.tick = QTimer(self, interval=frame_ms(), timeout=self.step, timerType=Qt.PreciseTimer)
         self.last = 0.0
 
     def index(self, name):
@@ -434,12 +554,12 @@ class Segmented(QWidget):
         # ведущий край (по ходу движения) — жёсткая пружина, хвост — мягкая: так капля тянется
         self.stiff = [260.0, 700.0] if right else [700.0, 260.0]
         self.goal = goal
-        self.last = time.monotonic()
+        self.last = time.perf_counter()
         if not self.tick.isActive():
             self.tick.start()
 
     def step(self):
-        now = time.monotonic()
+        now = time.perf_counter()
         dt = min(1 / 30, now - self.last)
         self.last = now
         moving = False
@@ -487,13 +607,17 @@ class Segmented(QWidget):
             p.setOpacity(0.4)
         dark = bool(self.window().dark)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(QColor(255, 255, 255, 60 if dark else 170), 1))
-        p.setBrush(QColor(255, 255, 255, 25 if dark else 130))
+        pen, brush = ctl_colors(dark)
+        p.setPen(QPen(pen, 1))
+        p.setBrush(brush)
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         pill = QPainterPath()
         pill.addRoundedRect(r, r.height() / 2, r.height() / 2)
         skins.bevel(p, pill, r, dark, 0.45)
-        mouse = self.mapFromGlobal(QCursor.pos()) if self.underMouse() else None
+        # курсор — по настоящему положению: underMouse залипал, если мышь ушла, пока сверху было чужое окно
+        # («Ножницы»), — и под каплей светились два варианта сразу
+        mouse = self.mapFromGlobal(QCursor.pos())
+        mouse = mouse if self.rect().contains(mouse) else None
         full_h = r.height() - 4
         cells = [QRectF(2 + i * self.cell, 2, self.cell, full_h) for i in range(len(self.options))]
         for i, cell in enumerate(cells):  # наведение — мягкая подсветка под мышью
@@ -533,11 +657,12 @@ class Segmented(QWidget):
 
 
 @lru_cache(maxsize=8)
-def _scene(w, h, dark):
+def _scene(w, h, dark, colors=None):
     """Фон превью: мягкий градиент с цветными пятнами (как обои), чтобы было видно стекло.
-    Считает Rust-модуль (liquid_glass.scene, ~4 мс вместо 70–150), без него — numpy ниже."""
+    Считает Rust-модуль (liquid_glass.scene, ~4 мс вместо 70–150), без него — numpy ниже.
+    colors — три цвета пятен (0..1) вместо обычных: сцена галереи берёт их из темы оформления."""
     rust = getattr(glass, "_rust", None)
-    if rust is not None and hasattr(rust, "scene"):
+    if rust is not None and hasattr(rust, "scene") and colors is None:
         try:
             return rust.scene(w, h, bool(dark))
         except Exception as err:
@@ -550,6 +675,8 @@ def _scene(w, h, dark):
     else:
         img = np.dstack([0.93 - 0.08 * v, 0.88 + 0.06 * u, 0.92 + 0.05 * v])
         blobs = [(0.15, 0.25, (1.0, 0.55, 0.42)), (0.85, 0.30, (0.35, 0.70, 1.0)), (0.55, 0.90, (0.98, 0.80, 0.30))]
+    if colors is not None:
+        blobs = [(bx, by, c) for (bx, by, _), c in zip(blobs, colors)]
     for bx, by, color in blobs:
         a = np.exp(-(((u - bx) / 0.22) ** 2 + ((v - by) / 0.30) ** 2))[..., None]
         img = img * (1 - a * 0.85) + np.array(color, np.float32) * a * 0.85
@@ -631,6 +758,7 @@ class Preview(QWidget):
     потом последний кадр сохраняется, копия удаляется. Дальше — только картинка: ни таймеров, ни памяти."""
 
     W, H = 222, 112
+    CAP = 0.8  # крупнее не растягивать (у большого превью на сцене — 1)
 
     def __init__(self, cls):
         super().__init__()
@@ -700,9 +828,10 @@ class Preview(QWidget):
             w.layout().activate()
             w.adjustSize()
         if (w.width(), w.height(), dark, skins.version) != self.key:  # тема — стекло превью пересчитать
-            self.key = (w.width(), w.height(), dark, skins.version)
             self._build(dark)
+            self.key = (w.width(), w.height(), dark, skins.version)  # после удачной сборки: упала — соберём ещё раз
         self.pix = w.grab()
+        self.card_wh = (w.card().width(), w.card().height())  # для плитки «Размер» в галерее
         # куда класть снимок — запоминаем: после release() копии нет, а последний кадр каталог показывает
         self.dst = QRectF(self.ox * self.s, self.oy * self.s, w.width() * self.s, w.height() * self.s)
         self.compose()
@@ -748,6 +877,10 @@ class Preview(QWidget):
         p.end()
         self.final = pix
 
+    def scene_colors(self):
+        """Цвета пятен фона (переопределяется): у карточек — обычные."""
+        return None
+
     def release(self):
         """Каталог закрыли: копия виджета не нужна. Она — целый виджет со своими таймерами, запросами
         погоды и стеклом; 25 таких копий, оставленных жить, — десятки МБ и лишняя работа в фоне.
@@ -761,9 +894,9 @@ class Preview(QWidget):
     def _build(self, dark):
         """Стекло копии — из фона превью (масштаб: виджет целиком влезает в карточку)."""
         w = self.copy
-        self.s = s = min((self.W - 10) / w.width(), (self.H - 6) / w.height(), 0.8)
+        self.s = s = min((self.W - 10) / w.width(), (self.H - 6) / w.height(), self.CAP)
         BW, BH = int(self.W / s) + 1, int(self.H / s) + 1
-        scene = _scene(BW, BH, dark)
+        scene = _scene(BW, BH, dark, self.scene_colors())
         self.ox, self.oy = (BW - w.width()) / 2, (BH - w.height()) / 2
         card = w.card()
         src = glass._crop(scene, int(self.ox) + card.x() - glass.PAD, int(self.oy) + card.y() - glass.PAD,
@@ -831,7 +964,7 @@ class CardText(QWidget):
             pix.fill(Qt.transparent)
             p = QPainter(pix)
             p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
-            th = glass.THEMES[dark]
+            th = glass.CATALOG_THEMES[dark]
             p.drawPixmap(QRectF(0, 0, 22, 22), self.icon, QRectF(self.icon.rect()))
             p.setFont(self.name_font)
             p.setPen(QColor(th["fg"]))
@@ -926,7 +1059,7 @@ class Card(QFrame):
         key = (self.size().toTuple(), dark, hover, dpr)
         if key != self._bg_key:
             self._bg_key = key
-            th = glass.THEMES[dark]
+            th = glass.CATALOG_THEMES[dark]
             pix = QPixmap(int(self.width() * dpr), int(self.height() * dpr))
             pix.setDevicePixelRatio(dpr)
             pix.fill(Qt.transparent)
@@ -954,6 +1087,427 @@ class Card(QFrame):
             self.on_click()
 
 
+# ---------- раздел «Виджеты»: галерея как на телефоне (08.12.2026, набросок «Б») ----------
+# Слева список по группам, по центру — выбранный виджет крупно, справа — его настройки (то, что раньше было
+# только в меню по правому клику), внизу — что сейчас на рабочем столе. Старые карточки (Card) живут скрытыми:
+# на них держатся переключатели, счётчики фото/гифок и моды — вся прежняя логика включения не менялась.
+
+GROUPS = (
+    ("Время", ("meteoclock", "analog", "clock", "worldclock", "calendar", "progress", "countdown", "timer",
+               "stopwatch", "sun", "moon")),
+    ("Музыка", ("player", "lyrics", "visualizer", "volume")),
+    ("Погода", ("weather", "air")),
+    ("Система", ("system", "processes", "network", "gpu", "ping", "claude", "clipboard", "calc",
+                 "currency", "quick", "tools")),
+    ("Дела и здоровье", ("water", "habits", "todo", "notes", "focus", "breathe", "dice")),
+    ("Фото и папки", ("photo", "gif", "folder")),
+)
+
+
+def widget_groups():
+    """[(название группы, [классы])] — по GROUPS; виджеты модов — в «Моды», незнакомые — в «Другое»."""
+    by_key = {c.key: c for c in widgets.ALL}
+    out, seen = [], set()
+    for name, keys in GROUPS:
+        items = [by_key[k] for k in keys if k in by_key]
+        seen.update(c.key for c in items)
+        if items:
+            out.append((tr(name), items))
+    mods_ = [c for c in widgets.ALL if c.key not in seen and getattr(c, "mod_info", None)]
+    rest = [c for c in widgets.ALL if c.key not in seen and not getattr(c, "mod_info", None)]
+    if mods_:
+        out.append((tr("Моды"), mods_))
+    if rest:
+        out.append((tr("Другое"), rest))
+    return out
+
+
+class WidgetRow(QAbstractButton):
+    """Строка списка: значок в плитке, название и под ним коротко описание; справа — плашка «на столе».
+    Выбранная — подсвечена. (Одна строка с названием выглядела пусто — «слишком пусто», 08.12.2026.)"""
+
+    def __init__(self, cls):
+        super().__init__(cursor=Qt.PointingHandCursor)
+        self.cls = cls
+        self.on = False
+        self.selected = False
+        self.icon_pix = icons.app_icon(cls.copy_of or cls.key, 28)
+        self.setFixedHeight(52)
+        self.setAttribute(Qt.WA_Hover)
+        self.setToolTip(cls.description)
+        self.f_title = QFont("Segoe UI")
+        self.f_title.setPixelSize(14)
+        self.f_sub = QFont("Segoe UI")
+        self.f_sub.setPixelSize(11)
+        self.f_chip = QFont("Segoe UI")
+        self.f_chip.setPixelSize(10)
+        self.f_chip.setWeight(QFont.DemiBold)
+
+    def paintEvent(self, event):
+        dark = bool(self.window().dark)
+        th = glass.CATALOG_THEMES[dark]
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if self.selected:
+            c = QColor(skins.ACCENT)
+            c.setAlpha(70 if dark else 55)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawRoundedRect(r, 14, 14)
+        elif self.underMouse():
+            p.setPen(Qt.NoPen)
+            p.setBrush(css_color(th["card"]))
+            p.drawRoundedRect(r, 14, 14)
+        p.drawPixmap(QRectF(10, 12, 28, 28), self.icon_pix, QRectF(self.icon_pix.rect()))
+        acc = QColor(skins.ACCENT).lighter(135) if dark else QColor(skins.ACCENT).darker(110)
+        chip_w = 0
+        if self.on:  # на рабочем столе — плашка цвета акцента
+            text = tr("на столе")
+            chip_w = QFontMetricsF(self.f_chip).horizontalAdvance(text) + 14
+            box = QRectF(self.width() - chip_w - 10, 9, chip_w, 16)
+            bg = QColor(skins.ACCENT)
+            bg.setAlpha(55 if dark else 40)
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(box, 8, 8)
+            p.setFont(self.f_chip)
+            p.setPen(acc)
+            p.drawText(box, Qt.AlignCenter, text)
+            chip_w += 14
+        x = 48
+        p.setFont(self.f_title)
+        p.setPen(QColor(th["fg"]))
+        w = self.width() - x - 10 - chip_w
+        p.drawText(QRectF(x, 7, w, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetricsF(self.f_title).elidedText(self.cls.title, Qt.ElideRight, w))
+        p.setFont(self.f_sub)
+        p.setPen(QColor(th["dim"]))
+        w = self.width() - x - 12
+        p.drawText(QRectF(x, 27, w, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetricsF(self.f_sub).elidedText(self.cls.description, Qt.ElideRight, w))
+        p.end()
+
+
+class GroupHead(QWidget):
+    """Подпись группы в списке: название и справа счётчик «на столе / всего» плашкой."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.name, self.on, self.total = name, 0, 0
+        self.setFixedHeight(34)
+
+    def set_counts(self, on, total):
+        if (on, total) != (self.on, self.total):
+            self.on, self.total = on, total
+            self.update()
+
+    def text(self):
+        return self.name
+
+    def paintEvent(self, event):
+        dark = bool(self.window().dark)
+        th = glass.CATALOG_THEMES[dark]
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        f = QFont("Segoe UI")
+        f.setPixelSize(12)
+        f.setWeight(QFont.DemiBold)
+        p.setFont(f)
+        p.setPen(QColor(th["dim"]))
+        p.drawText(QRectF(12, 10, self.width() - 80, 22), Qt.AlignLeft | Qt.AlignVCenter, self.name.upper())
+        line = css_color(th["cardline"])
+        text = f"{self.on} / {self.total}"
+        fc = QFont("Segoe UI")
+        fc.setPixelSize(10)
+        fc.setWeight(QFont.DemiBold)
+        cw = QFontMetricsF(fc).horizontalAdvance(text) + 14
+        box = QRectF(self.width() - cw - 10, 13, cw, 16)
+        p.setPen(QPen(line, 1))
+        p.setBrush(css_color(th["card"]))
+        p.drawRoundedRect(box, 8, 8)
+        p.setFont(fc)
+        p.setPen(QColor(th["fg"]) if self.on else QColor(th["dim"]))
+        p.drawText(box, Qt.AlignCenter, text)
+        p.end()
+
+
+class StagePreview(Preview):
+    """Большое превью выбранного виджета на сцене. Снимки — свои (stage_…), с маленькими не путаются."""
+
+    W, H = 600, 320
+    CAP = 1.0
+
+    # Фон сцены и виджет — разные слои: фон (пятна в цветах темы) рисуется сам и стоит на месте, в снимке —
+    # только виджет на прозрачном. Так при смене виджета пружинит сама карточка, а не вся картинка с фоном
+    # («надо именно виджет менять, а не всю картинку», 08.12.2026). Узор фона не зависит от масштаба
+    # виджета (пятна — в долях кадра), поэтому стекло виджета, посчитанное по своей копии фона, с ним сходится.
+    PREFIX = "stage2_"  # снимки «только виджет»; старые stage_ (с фоном) не подходят
+
+    def shot_name(self, dark):
+        return self.PREFIX + super().shot_name(dark)  # тема — уже в имени: сменили тему — новый снимок
+
+    def compose(self):
+        """Снимок — только виджет на прозрачном, на своём месте в кадре сцены."""
+        if self.pix is None or getattr(self, "dst", None) is None:
+            self.final = None
+            return
+        dpr = self.devicePixelRatioF()
+        pix = QPixmap(int(self.W * dpr), int(self.H * dpr))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        p.drawPixmap(self.dst, self.pix, QRectF(self.pix.rect()))
+        p.end()
+        self.final = pix
+
+    def backdrop(self, dark):
+        """Фон сцены — скруглённые «обои» в цветах темы; один на тему, для всех виджетов."""
+        dpr = self.devicePixelRatioF()
+        key = (dark, skins.version, dpr)
+        if getattr(self, "_bd_key", None) != key:
+            self._bd_key = key
+            scene = _scene(self.W, self.H, dark, self.scene_colors())
+            img = glass.to_image(np.dstack([scene, np.full(scene.shape[:2], 255, np.uint8)]))
+            pix = QPixmap(int(self.W * dpr), int(self.H * dpr))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.transparent)
+            p = QPainter(pix)
+            p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0, 0, self.W, self.H), 14, 14)
+            p.setClipPath(path)
+            p.drawImage(QRectF(0, 0, self.W, self.H), img)
+            p.end()
+            self._bd_pix = pix
+        return self._bd_pix
+
+    def scene_colors(self):
+        """Фон сцены — в цветах темы оформления: акцент, второй акцент и оттенок стекла темы
+        (пользователь: «чтобы при любой теме менялась», 08.12.2026)."""
+        s = skins.current()
+        tint = s.get("tint")
+        third = QColor(tint[0]) if isinstance(tint, tuple) and isinstance(tint[0], str) and tint[0].startswith("#")             else QColor(skins.ACCENT).darker(140)
+        if third.lightness() > 200 or third.lightness() < 30:  # белый «Иней» / почти чёрная «Ночь» — пятно акцента
+            third = QColor(skins.ACCENT2).lighter(115)
+        # кортеж, не список: _scene кэшируется (lru_cache) — список «unhashable» ронял превью (08.12.2026)
+        return tuple((c.redF(), c.greenF(), c.blueF()) for c in (QColor(skins.ACCENT), QColor(skins.ACCENT2), third))
+
+    def save_shot(self, name):
+        try:
+            os.makedirs(SHOTS, exist_ok=True)
+            prefix = name[:len(self.PREFIX) + len(self.cls.key) + 3]  # stage2_<ключ>_<d|l>_
+            for old in os.listdir(SHOTS):
+                if old.startswith(prefix) and old != name:
+                    try:
+                        os.remove(os.path.join(SHOTS, old))
+                    except OSError:
+                        pass
+            self.final.save(os.path.join(SHOTS, name), "PNG")
+        except OSError as err:
+            applog.line(f"превью: снимок сцены {self.cls.key} не сохранён ({err})")
+        self.shown = name
+        self.release()
+
+    def set_cls(self, cls):
+        old = getattr(self, "final", None)
+        self.release()
+        self.cls = cls
+        self.shown = self.final = self.pix = self.bg = self.dst = None
+        self.key = None
+        self.spring(old)
+
+    # «Пружина» при смене виджета (08.12.2026, вариант 3 из предложенных): прошлый виджет чуть сжимается
+    # и гаснет, новый вырастает из центра с перелётом, как капля в переключателях. Анимируются готовые
+    # картинки (прошлый снимок и новый final) — кадр дешёвый, идёт по частоте монитора (Tween).
+    SPRING_MS = 560
+
+    def spring(self, old):
+        self.old_final = old
+        self.k = 0.0
+        if getattr(self, "_tw", None) is None:
+            self._tw = Tween(self, duration=self.SPRING_MS)
+            self._tw.valueChanged.connect(self._spring_step)
+            self._tw.finished.connect(self._spring_done)
+            self._grow = QEasingCurve(QEasingCurve.OutBack)
+            self._grow.setOvershoot(1.9)
+        self._tw.stop()
+        self._tw.start()
+
+    def _spring_step(self, v):
+        self.k = v
+        self.update()
+
+    def _spring_done(self):
+        self.k = None
+        self.old_final = None
+        self.update()
+
+    def paintEvent(self, event):
+        k = getattr(self, "k", None)
+        if getattr(self, "final", None) is None:
+            self.compose()
+        p = QPainter(self)
+        p.setRenderHints(QPainter.SmoothPixmapTransform | QPainter.Antialiasing)
+        p.drawPixmap(0, 0, self.backdrop(bool(self.window().dark)))  # фон стоит на месте
+        if k is None:
+            if self.final is not None:
+                p.drawPixmap(0, 0, self.final)
+            p.end()
+            return
+        c = QPointF(self.width() / 2, self.height() / 2)
+
+        def draw(pix, scale, opacity):
+            if pix is None or opacity <= 0.01:
+                return
+            p.save()
+            p.setOpacity(opacity)
+            p.translate(c)
+            p.scale(scale, scale)
+            p.translate(-c)
+            p.drawPixmap(0, 0, pix)
+            p.restore()
+        out = min(1.0, k / 0.32)  # прошлый: первая треть — сжаться на 8% и погаснуть
+        draw(self.old_final, 1 - 0.08 * out, 1 - out)
+        t = max(0.0, (k - 0.14) / 0.86)  # новый: чуть позже — вырасти с 86% с перелётом
+        draw(self.final, 0.86 + 0.14 * self._grow.valueForProgress(t), min(1.0, t * 2.6))
+        p.end()
+
+
+class StageBox(QWidget):
+    """Сцена: большое превью по центру. preview — как у карточки (её берёт очередь превью каталога)."""
+
+    def __init__(self, cls):
+        super().__init__()
+        self.preview = StagePreview(cls)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addStretch()
+        lay.addWidget(self.preview, alignment=Qt.AlignHCenter)
+        lay.addStretch()
+        self.setMinimumHeight(StagePreview.H + 20)
+
+
+class IconChip(QAbstractButton):
+    """Кнопка в полосе «Сейчас на рабочем столе»: значок виджета и название в стеклянной капсуле."""
+
+    def __init__(self, key, text):
+        super().__init__(cursor=Qt.PointingHandCursor)
+        self.setText(text)
+        self.icon_pix = icons.app_icon(key, 18)
+        self.setAttribute(Qt.WA_Hover)
+        f = QFont("Segoe UI")
+        f.setPixelSize(13)
+        self.setFont(f)
+        self.setFixedHeight(34)
+        self.setMinimumWidth(int(QFontMetricsF(f).horizontalAdvance(text)) + 52)
+
+    def paintEvent(self, event):
+        dark = bool(self.window().dark)
+        th = glass.CATALOG_THEMES[dark]
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(css_color(th["cardline"]), 1))
+        p.setBrush(css_color(th["cardhover" if self.underMouse() else "card"]))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        path = QPainterPath()
+        path.addRoundedRect(r, r.height() / 2, r.height() / 2)
+        skins.bevel(p, path, r, dark, 0.45)
+        p.drawPixmap(QRectF(10, 8, 18, 18), self.icon_pix, QRectF(self.icon_pix.rect()))
+        p.setPen(QColor(th["fg"]))
+        p.drawText(QRectF(34, 0, self.width() - 44, self.height()), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetricsF(self.font()).elidedText(self.text(), Qt.ElideRight, self.width() - 44))
+        p.end()
+
+
+class FactTile(core.GlassFrame):
+    """Плитка-факт под сценой: крупное значение и подпись (как счётчики на виджетах)."""
+
+    def __init__(self):
+        super().__init__(objectName="tile")  # плитка внутри панели (стиль QFrame#tile)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 8, 14, 9)
+        v.setSpacing(0)
+        self.value = QLabel()
+        self.value.setStyleSheet("font-family: 'Bahnschrift SemiBold'; font-size: 18px;")
+        self.label = QLabel(objectName="dim")
+        self.label.setStyleSheet("font-size: 11px;")
+        v.addWidget(self.value)
+        v.addWidget(self.label)
+
+    def set(self, value, label):
+        self.value.setText(value)
+        self.label.setText(label)
+
+
+class HScroll(QScrollArea):
+    """Прокрутка вбок без полосы: колёсико мыши листает влево-вправо. По краям, где есть что листать,
+    содержимое мягко растворяется в фоне окна (поверх — полупрозрачный градиент цвета фона).
+    Маска прозрачности (QGraphicsOpacityEffect) на прокрутке роняла программу (08.12.2026) — только рисование."""
+
+    FADE = 40  # ширина растворения, px
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.edges = EdgeFade(self)
+        self.horizontalScrollBar().valueChanged.connect(lambda _: self.edges.update())
+        self.horizontalScrollBar().rangeChanged.connect(lambda *_: self.edges.update())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.edges.setGeometry(self.rect())
+        self.edges.raise_()
+
+    def wheelEvent(self, event):
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() - event.angleDelta().y() - event.angleDelta().x())
+        event.accept()
+
+
+class EdgeFade(QWidget):
+    """Градиенты цвета фона окна по краям прокрутки (там, где за краем ещё есть содержимое)."""
+
+    def __init__(self, area):
+        super().__init__(area)
+        self.area = area
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        win = self.window()
+        img = getattr(win, "bg_img", None)
+        if img is None:
+            return
+        base = img.pixelColor(img.width() // 2, img.height() // 2)
+        bar = self.area.horizontalScrollBar()
+        p = QPainter(self)
+        w = min(self.area.FADE, self.width() // 3)
+        for show, x0, x1 in ((bar.value() > 0, 0, w), (bar.value() < bar.maximum(), self.width(), self.width() - w)):
+            if not show:
+                continue
+            g = QLinearGradient(x0, 0, x1, 0)
+            solid = QColor(base)
+            clear = QColor(base)
+            clear.setAlpha(0)
+            g.setColorAt(0, solid)
+            g.setColorAt(1, clear)
+            p.fillRect(QRectF(min(x0, x1), 0, w, self.height()), QBrush(g))
+        p.end()
+
+
+def section_card(title):
+    """Карточка группы настроек справа: заголовок и место под содержимое. -> (карточка, раскладка)."""
+    card = core.GlassFrame(objectName="card")
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(16, 12, 16, 14)
+    lay.setSpacing(10)
+    head = QLabel(title)
+    head.setStyleSheet("font-size: 14px; font-weight: 600;")
+    lay.addWidget(head)
+    return card, lay
+
+
 class Catalog(DesktopWidget):
     key = "catalog"
     title = tr("Каталог")
@@ -975,8 +1529,12 @@ class Catalog(DesktopWidget):
         self.sets = {}  # окна наборов «Фото» и «Гифки» (создаются при первом открытии)
         self.quitting = False
 
+        # окно как у обычных программ: тень и скругление рисует Windows, поля под свою тень не нужны
+        self.setContentsMargins(0, 0, 0, 0)
+        # и не прозрачное: прозрачное (слоёное) окно Windows при развороте показывало в прежнем размере
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 18, 18, 22)
+        lay.setContentsMargins(24, 18, 20, 22)
         lay.setSpacing(14)
         head = QHBoxLayout()
         titles = QVBoxLayout()
@@ -998,7 +1556,7 @@ class Catalog(DesktopWidget):
         for w in (title, sub):
             w.setFixedWidth(int(width) + 12)
         head.addLayout(titles)
-        head.addSpacing(18)
+        head.addStretch()  # капсула разделов — по центру шапки
         # одно приложение — три раздела: виджеты, остров, погода (место — общее для виджетов и острова)
         self.section_bar = Segmented([("widgets", tr("Виджеты")), ("island", tr("Остров")), ("weather", tr("Погода")),
                                       ("themes", tr("Темы")), ("mods", tr("Моды"))],
@@ -1034,6 +1592,10 @@ class Catalog(DesktopWidget):
         minimize.setToolTip(tr("Свернуть"))
         minimize.clicked.connect(self.showMinimized)
         head.addWidget(minimize, alignment=Qt.AlignTop)
+        self.max_btn = TitleButton("max")
+        self.max_btn.setToolTip(tr("Развернуть"))
+        self.max_btn.clicked.connect(lambda: self.showNormal() if self.isMaximized() else self.showMaximized())
+        head.addWidget(self.max_btn, alignment=Qt.AlignTop)
         close = TitleButton("close")
         close.setToolTip(tr("Закрыть (виджеты продолжат работать, значок — в трее)"))
         close.clicked.connect(self.close)
@@ -1082,11 +1644,19 @@ class Catalog(DesktopWidget):
                                   "на свои места, показать и перерисовать стекло. Ничего не сбрасывается."))
         refresh_top.clicked.connect(self.refresh_widgets)
         sort_row.addWidget(refresh_top)
-        page_lay.addLayout(sort_row)
-        page_lay.addWidget(self.scroll)
+        # прежняя сетка карточек и порядок — скрыты (на них держатся переключатели, счётчики и моды),
+        # на виду — галерея (build_gallery)
+        self.old_holder = QWidget(page)
+        old_lay = QVBoxLayout(self.old_holder)
+        old_lay.addLayout(sort_row)
+        old_lay.addWidget(self.scroll)
+        self.old_holder.hide()
+        self.build_gallery(page_lay)
 
         # настройки приложения — своя страница «Настройки» (шестерёнка в шапке), карточками, как в настройках
         # телефона: раньше это была панель из двух плотных строк под каталогом — тесно и непонятно
+        # карточки собираются как раньше (в две колонки), потом раскладываются по разделу-галерее
+        # (build_settings_pane): группы слева, карточка выбранной группы справа, превью стекла по центру
         settings = QWidget()
         settings.setAttribute(Qt.WA_TranslucentBackground)
         cols = QHBoxLayout(settings)
@@ -1152,6 +1722,14 @@ class Catalog(DesktopWidget):
                    "Тогда стекло берётся из обоев или кадра Wallpaper Engine (окна под виджетом не просвечивают).\n"
                    "У острова — свой такой тумблер: «Остров» → «Вид»."),
                 tr("Демонстрация в Discord, OBS, «Ножницы»"))
+        self.streams_auto = Switch()
+        self.streams_auto.set_quiet(bool(app.get("streams_auto", False)))
+        self.streams_auto.toggled.connect(self.set_streams_auto)
+        r = add(grid, r, tr("Только пока открыт OBS"), self.streams_auto,
+                tr("«Видно в стримах» включается само, пока запущен OBS, Streamlabs, XSplit, Twitch Studio или vMix.\n"
+                   "Без них — обычный живой акрил: быстрее и легче для процессора,\n"
+                   "с «Повышенным обновлением» — до 60 кадров. Действует и на остров."),
+                tr("Стримы — только когда открыт OBS"))
         left.addWidget(box)
 
         # ---- рабочий стол
@@ -1255,15 +1833,18 @@ class Catalog(DesktopWidget):
             self.glass_labels[key] = (label, "", unit)
         right.addWidget(box)
         right.addStretch()
-        self.settings_page = settings
+        groups = [lay_.itemAt(i).widget() for lay_ in (left, right) for i in range(lay_.count())
+                  if lay_.itemAt(i).widget() is not None]
+        self.settings_page = self.build_settings_pane(groups)
         self.stack = QStackedWidget()
         self.stack.setAttribute(Qt.WA_TranslucentBackground)
         self.stack.addWidget(page)
         self.pages = {"widgets": page}
-        for name, sec in (("island", sections.IslandPage(Switch, Segmented)),
-                          ("weather", sections.WeatherPage(Switch, Segmented, PillButton)),
-                          ("themes", sections.ThemesPage(Segmented, PillButton)),
-                          ("mods", sections.ModsPage(Switch, PillButton, self.mod_changed, Segmented)),
+        # разделы в виде галереи (08.12.2026): логика — прежние классы из sections.py, раскладка — page_*.py
+        for name, sec in (("island", page_island.IslandPane(Switch, Segmented)),
+                          ("weather", page_weather.WeatherPane(Switch, Segmented, PillButton)),
+                          ("themes", page_themes.ThemesPane(Segmented, PillButton)),
+                          ("mods", self.make_mods_pane()),
                           ("settings", self.settings_page)):
             holder = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
             holder.setWidget(sec)
@@ -1311,25 +1892,105 @@ class Catalog(DesktopWidget):
 
     shadow_ready = Signal(object, object)
 
-    def make_shadow(self, card, dark):
-        """Тень под окном каталога — ~350 мс (окно большое): считаем в фоне, пока — прежняя или без неё."""
-        want = (card.width(), card.height(), bool(dark))
-        if getattr(self, "_shadow_want", None) == want:
-            return
-        self._shadow_want = want
+    # ---------- окно как у обычных программ ----------
+    # 07.12.2026 (пользователь: «каталог как обычное окно, а не как часть виджетов»): раньше это был большой
+    # виджет — своя тень в прозрачном поле, тащится за любое место, края не тянутся, Win+стрелки не работают.
+    # Теперь рамку Windows оставляем, но не рисуем (WM_NCCALCSIZE: всё окно — содержимое): тень, скругление,
+    # прилипание к краям экрана, разворот, растягивание за край и анимации — системные. Шапка — наша, как была.
 
-        def work():
-            img = glass.render_shadow(want[0], want[1], RADIUS, SHADOW, want[2])
-            try:
-                self.shadow_ready.emit(want, img)
-            except RuntimeError:  # окно уже закрыли
-                pass
-        threading.Thread(target=work, daemon=True).start()
+    WIN_RADIUS = 8  # скругление окна Windows 11: углы обрезает сама система, стекло — под них
+
+    def card(self):
+        return self.rect()  # без поля под свою тень
+
+    def make_shadow(self, card, dark):
+        self.shadow_img = None  # тень — от Windows
 
     def on_shadow(self, want, img):
-        if want == getattr(self, "_shadow_want", None):
-            self.shadow_img = img
-            self.update()
+        pass
+
+    def _rim_draw(self, p, card):
+        pass  # тонкую рамку окна рисует Windows 11
+
+    def mousePressEvent(self, event):
+        pass  # окно тащат за шапку (её отдаёт Windows, см. nativeEvent), а не за любое место, как виджет
+
+    def mouseMoveEvent(self, event):
+        pass
+
+    def mouseReleaseEvent(self, event):
+        pass
+
+    def _frame(self):
+        """Толщина рамки Windows (физ. пиксели): развёрнутое окно система выносит за край экрана на неё."""
+        user32 = ctypes.windll.user32
+        dpi = user32.GetDpiForWindow(int(self.winId())) or 96
+        return user32.GetSystemMetricsForDpi(32, dpi) + user32.GetSystemMetricsForDpi(92, dpi)  # SIZEFRAME + PADDED
+
+    def _caption(self, local):
+        """Точка шапки, за которую окно тащат (не кнопка, не вкладки): пустое место и заголовок с подписью."""
+        bottom = self.section_bar.mapTo(self, QPoint(0, self.section_bar.height())).y() + 8
+        if local.y() > bottom:
+            return False
+        child = self.childAt(local)
+        return child is None or child in (self.title_label, self.sub_label)
+
+    def nativeEvent(self, event_type, message):
+        msg = ctypes.wintypes.MSG.from_address(int(message))
+        if msg.message == 0x0083 and msg.wParam:  # WM_NCCALCSIZE: рамку не рисуем — всё окно наше
+            if ctypes.windll.user32.IsZoomed(msg.hWnd):
+                r = ctypes.wintypes.RECT.from_address(msg.lParam)
+                f = self._frame()
+                r.left += f
+                r.top += f
+                r.right -= f
+                r.bottom -= f
+            return True, 0
+        if msg.message == 0x0084:  # WM_NCHITTEST: края — растянуть, шапка — тащить, остальное — кнопки и карточки
+            x = ctypes.c_short(msg.lParam & 0xFFFF).value
+            y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+            r = ctypes.wintypes.RECT()
+            ctypes.windll.user32.GetWindowRect(msg.hWnd, ctypes.byref(r))
+            if not ctypes.windll.user32.IsZoomed(msg.hWnd):
+                b = round(6 * self.devicePixelRatioF())
+                left, right = x < r.left + b, x >= r.right - b
+                top, bottom = y < r.top + b, y >= r.bottom - b
+                code = {(True, False, True, False): 13, (False, True, True, False): 14,
+                        (True, False, False, True): 16, (False, True, False, True): 17}.get((left, right, top, bottom))
+                if code is None:
+                    code = 10 if left else 11 if right else 12 if top else 15 if bottom else None
+                if code is not None:
+                    return True, code
+            dpr = self.devicePixelRatioF()
+            if self._caption(QPoint(round((x - r.left) / dpr), round((y - r.top) / dpr))):
+                return True, 2  # HTCAPTION: тащить, двойной клик — развернуть, прилипание к краям
+            return True, 1  # HTCLIENT
+        if msg.message == 0x0232:  # WM_EXITSIZEMOVE: передвинули или растянули — запомнить
+            if not self.isMaximized():
+                self.cfg["x"], self.cfg["y"] = self.x(), self.y()
+                self.cfg["w"], self.cfg["h"] = self.width(), self.height()
+                config.save()
+        return super().nativeEvent(event_type, message)
+
+    def native_frame(self):
+        """Стили и тень окна: рамка (её не видно, но с ней работают края, Win+стрелки и анимации), тень DWM
+        и скругление Windows 11."""
+        hwnd = int(self.winId())
+        user32 = ctypes.windll.user32
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX | WS_SYSMENU | 0x00010000 | 0x00040000
+                              | 0x00C00000)  # MAXIMIZEBOX, THICKFRAME, CAPTION
+        try:
+            dwm = ctypes.windll.dwmapi
+
+            class MARGINS(ctypes.Structure):
+                _fields_ = [("l", ctypes.c_int), ("r", ctypes.c_int), ("t", ctypes.c_int), ("b", ctypes.c_int)]
+            dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(MARGINS(1, 1, 1, 1)))  # с ним DWM рисует тень
+            pref = ctypes.c_int(2)  # DWMWCP_ROUND
+            dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
+        except Exception as err:  # Windows 10: скругления нет — окно просто с прямыми углами
+            applog.error("main.Catalog.native_frame", err)
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)  # FRAMECHANGED
 
     def rebuild_now(self):
         """Каталог большой: стекло под ним — ~80 мс (у виджета ~12). Считать его на каждом движении мыши
@@ -1369,34 +2030,41 @@ class Catalog(DesktopWidget):
 
     def slide_in(self, w, direction, shift=40, ms=340):
         """Страница въезжает со стороны выбранного раздела и проявляется — вслед за каплей переключателя."""
-        prev = getattr(w, "_slide", None)
-        if prev is not None:
-            prev.stop()
-            prev.finished.emit()
-        eff = QGraphicsOpacityEffect(w)
-        w.setGraphicsEffect(eff)
-        base = w.pos()
-        anim = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=ms, easingCurve=QEasingCurve.OutCubic)
+        stack = w.parentWidget()
+        others = [stack.widget(i) for i in range(stack.count())] if isinstance(stack, QStackedWidget) else []
+        for other in [w] + [o for o in others if o is not w]:  # и снимки соседних страниц — долой сразу
+            prev = getattr(other, "_slide", None)
+            if prev is not None:
+                prev.stop()
+                prev.finished.emit()
+        # Едет не сама страница, а её снимок: прозрачность (QGraphicsOpacityEffect) над живой страницей
+        # заставляла Qt каждый кадр рисовать её заново со всеми карточками — выходило ~30 кадров в секунду
+        # вместо частоты монитора (08.12.2026). Снимок — один раз в начале, дальше кадр — одна картинка.
+        ghost = SlideGhost(w)
+        # спрятанный — место в раскладке держит: иначе заголовок раздела на время анимации «пропадал»
+        # из шапки, она становилась ниже и страница подпрыгивала на него (08.12.2026)
+        policy = w.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        w.setSizePolicy(policy)
+        w.hide()
+        anim = Tween(self, duration=ms, easingCurve=QEasingCurve(QEasingCurve.OutCubic))
 
         def frame(t):
-            eff.setOpacity(min(1.0, t * 1.4))
-            w.move(base.x() + round(shift * direction * (1 - t)), base.y())
+            ghost.set(min(1.0, t * 1.4), round(shift * direction * (1 - t)))
 
         def done():
             w._slide = None
-            w.setGraphicsEffect(None)
-            w.move(base)
+            ghost.deleteLater()
+            # показать, только если страница всё ещё выбрана: при быстром переключении разделов прошлая
+            # анимация завершается досрочно, и её страница всплывала поверх новой (08.12.2026)
+            stack = w.parentWidget()
+            if not isinstance(stack, QStackedWidget) or stack.currentWidget() is w:
+                w.show()
         anim.valueChanged.connect(frame)
         anim.finished.connect(done)
         w._slide = anim
         frame(0.0)
         anim.start()
-
-    def mouseReleaseEvent(self, event):
-        was = self._drag is not None
-        super().mouseReleaseEvent(event)
-        if was:
-            self.rebuild()  # отпустили — свежее стекло на новом месте
 
     def refresh_previews(self):
         if self._drag is not None:  # тащат окно — превью подождут, иначе секундные рывки
@@ -1407,7 +2075,10 @@ class Catalog(DesktopWidget):
         # Готовые — обновить сразу (дёшево); новые — в очередь, по одной между кадрами (иначе зависание на секунды)
         self.build_queue = []
         self.refresh_counts()
-        for card in self.cards.values():
+        boxes = list(self.cards.values()) + [getattr(self, n) for n in ("stage", "settings_stage") if hasattr(self, n)]
+        if getattr(getattr(self, "mods_pane", None), "live", None) is not None:
+            boxes.append(self.mods_pane.live)
+        for card in boxes:
             if card.visibleRegion().isEmpty():
                 continue
             if card.preview.ready():
@@ -1430,12 +2101,11 @@ class Catalog(DesktopWidget):
     def showEvent(self, event):
         super().showEvent(event)
         # окно без рамки, но сворачивается как обычное: кнопкой, кликом по значку на панели задач, Win+D
-        hwnd = int(self.winId())
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX | WS_SYSMENU)
+        self.native_frame()
         # превью — после плавного появления окна (260 мс): новое превью строится 20–350 мс и рвало анимацию;
         # пока — последние кадры превью, они сохраняются между открытиями
         QTimer.singleShot(350, self.refresh_previews)
+        QTimer.singleShot(400, self.scroll_to_pick)
         self.preview_timer.start()
 
     def release(self):
@@ -1444,6 +2114,11 @@ class Catalog(DesktopWidget):
         self.preview_timer.stop()
         for card in self.cards.values():
             card.preview.release()
+        for n in ("stage", "settings_stage"):
+            if hasattr(self, n):
+                getattr(self, n).preview.release()
+        if getattr(getattr(self, "mods_pane", None), "live", None) is not None:
+            self.mods_pane.live.preview.release()
         self.glass_img = self.last_src = self._chrome_pix = None
         self._chrome_key = None
         # стекло отпустили — значит и пометку «уже нарисовано» снять: иначе при следующем показе окно считало,
@@ -1458,6 +2133,9 @@ class Catalog(DesktopWidget):
     def changeEvent(self, event):
         # свёрнуто — превью не обновляем
         if event.type() == QEvent.WindowStateChange:
+            if hasattr(self, "max_btn"):  # значок: развернуть / вернуть как было
+                self.max_btn.update()
+                self.max_btn.setToolTip(tr("Свернуть в окно") if self.isMaximized() else tr("Развернуть"))
             if self.isMinimized():
                 self.release()
             elif self.isVisible():
@@ -1477,17 +2155,49 @@ class Catalog(DesktopWidget):
         return True
 
     def update_flat(self):
-        card = self.card()
+        """Фон окна — от темы, не от размера: маленькая картинка, растянутая на всё окно (paintEvent). Раньше фон
+        во весь размер считался на каждый шаг, пока окно тянут за край, — 0.37 с на шаг, окно «жёстко лагало»
+        (07.12.2026). Середина картинки — без света у края (он бы растянулся в широкую полосу)."""
         theme = self.cfg.get("theme", "auto")
         dark = self.auto_dark() if theme == "auto" else theme == "dark"
-        if self.flat_key != (card.size(), dark, "solid"):
-            self.flat_key = (card.size(), dark, "solid")
-            self.glass_img = glass.render_flat(card.width(), card.height(), RADIUS, dark, 100)
-            # тень огромного окна — ~250 мс: в фоне (make_shadow), а не здесь — это звалось прямо при показе,
-            # и все 250 мс Windows показывало старый кадр окна (каталог «открывался, пропадал и открывался»)
-            self.make_shadow(card, dark)
+        if self.flat_key != (dark, skins.version):
+            self.flat_key = (dark, skins.version)
+            if dark:
+                self.bg_img = glass.render_flat(96, 96, 0, dark, 100).copy(24, 24, 48, 48)
+            else:  # светлое: серый фон под белыми панелями (белое на белом сливалось)
+                self.bg_img = QImage(48, 48, QImage.Format_ARGB32_Premultiplied)
+                self.bg_img.fill(QColor(229, 231, 237))
             self.set_dark(dark)
             self.update()
+
+    def paintEvent(self, event):
+        """Фон — растянутая картинка, готовая под размер окна: растягивать на каждом кадре анимации
+        (перелистывание, капля, тумблеры перерисовывают кусок окна) — лишние миллисекунды на кадр."""
+        if getattr(self, "bg_img", None) is None:
+            self.update_flat()
+        dpr = self.devicePixelRatioF()
+        key = (self.size().toTuple(), dpr, self.bg_img.cacheKey())
+        if getattr(self, "_bg_key", None) != key:
+            self._bg_key = key
+            pix = QPixmap(max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr)))
+            pix.setDevicePixelRatio(dpr)
+            q = QPainter(pix)
+            q.setRenderHint(QPainter.SmoothPixmapTransform)
+            q.drawImage(QRectF(self.rect()), self.bg_img)
+            q.end()
+            self._bg_pix = pix
+        r = QRectF(event.rect())  # и цель, и источник — QRectF: с QRect + QRectF PySide не находит drawPixmap,
+        p = QPainter(self)        # рисовальщик оставался открытым и программа падала (08.12.2026)
+        p.drawPixmap(r, self._bg_pix, QRectF(r.topLeft() * dpr, r.size() * dpr))
+        p.end()
+
+    def moveEvent(self, event):
+        QWidget.moveEvent(self, event)  # не виджет: ни стекла, ни желе, ни подложки — просто окно
+        self._rect_cache = None
+
+    def resizeEvent(self, event):
+        QWidget.resizeEvent(self, event)
+        self.update()
 
     @staticmethod
     def auto_dark():
@@ -1500,8 +2210,15 @@ class Catalog(DesktopWidget):
             return True
 
     def open(self):
+        if not getattr(self, "_sized", False):  # размер — как растянули в прошлый раз, впервые — по карточкам
+            self._sized = True
+            g = self.screen().availableGeometry()
+            if "w" in self.cfg:
+                self.resize(min(self.cfg["w"], g.width()), min(self.cfg["h"], g.height()))
+            else:
+                self.adjustSize()
+                self.resize(self.width(), min(g.height() - 40, self.height() + self.scroll_want - self.scroll.height()))
         if "x" not in self.cfg:  # первый раз — по центру экрана
-            self.adjustSize()
             self.move(self.screen().availableGeometry().center() - self.rect().center())
         if not self.isVisible():
             # прозрачным — ещё ДО показа: окно с прозрачностью Windows при повторном показе сперва выводит
@@ -1516,6 +2233,13 @@ class Catalog(DesktopWidget):
 
     def contextMenuEvent(self, event):
         pass
+
+    def set_dark(self, dark):
+        if dark == self.dark:
+            return
+        super().set_dark(dark)
+        if not dark:
+            self.setStyleSheet(self.styleSheet() + LIGHT_EXTRA.format(accent=QColor(ACCENT).name()))
 
     def theme_changed(self):
         self.update()  # переключатели и ✕ берут тему у окна
@@ -1575,7 +2299,10 @@ class Catalog(DesktopWidget):
         """Высота прокрутки каталога — по числу рядов карточек (меняется, когда мод добавил или убрал карточку)."""
         rows = (len(widgets.ALL) + COLUMNS - 1) // COLUMNS
         avail = (self.screen() or QApplication.primaryScreen()).availableGeometry().height()
-        self.scroll.setFixedHeight(min(rows * 208 - 12, avail - 320))
+        # окно тянется за край (как у обычных программ) — прокрутка растёт вместе с ним; эта высота — только
+        # для первого открытия (open)
+        self.scroll.setMinimumHeight(196)
+        self.scroll_want = min(rows * 208 - 12, avail - 320)
 
     def mod_changed(self, mid):
         """Мод поставили, обновили, включили, выключили или удалили — каталог меняется сразу, без перезапуска.
@@ -1635,7 +2362,8 @@ class Catalog(DesktopWidget):
         """«Повышенное обновление»: стекло 120 раз в секунду вместо 30 — сохраняется и сразу действует у всех."""
         config.section("app")["boost_refresh"] = bool(on)
         config.save()
-        core.GLASS_HZ = 120 if on else 30
+        core.GLASS_HZ = 60 if on else 30  # 60 к/с: 120 снимков экрана в секунду ели 160% ядра
+        glass.DESK_MAX_AGE = 0.02 if on else 0.06  # кадр стола под обоями-сценой — чаще
         self.boost_warn.setVisible(bool(on))
         for w in list(self.instances.values()):
             w.interval = None  # set_rate заново посчитает интервал по новой частоте
@@ -1692,6 +2420,13 @@ class Catalog(DesktopWidget):
                 w.last_src = None
                 w.rebuild()
         self.refresh_previews()
+
+    def set_streams_auto(self, on):
+        config.section("app")["streams_auto"] = bool(on)
+        config.save()
+        for w in QApplication.topLevelWidgets():
+            if isinstance(w, DesktopWidget) and w.isVisible():
+                w.setup_capture()
 
     def set_on_screenshots(self, on):
         config.section("app")["on_screenshots"] = on
@@ -1842,6 +2577,478 @@ class Catalog(DesktopWidget):
                     card.set_btn.update()
             if base in self.sets:
                 self.sets[base].set_counts(texts, on, len(keys))
+        self.gallery_sync()
+
+    # ---------- галерея (раздел «Виджеты») ----------
+
+    def build_gallery(self, page_lay):
+        """Список слева, сцена по центру, настройки справа, полоса «на рабочем столе» внизу."""
+        self.rows = {}
+        self._gal_keys = None
+        self._gal_state = None
+        self._set_key = None
+        first = config.section("app").get("catalog_pick")
+        self.picked = next((c for c in widgets.ALL if c.key == first), widgets.ALL[0])
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        self.search = QLineEdit(placeholderText=tr("Найти виджет"), clearButtonEnabled=True)
+        self.search.setFixedWidth(262)
+        self.search.textChanged.connect(self.filter_list)
+        left.addWidget(self.search)
+        # слева — список по группам
+        self.list_box = QWidget()
+        self.list_lay = QVBoxLayout(self.list_box)
+        self.list_lay.setContentsMargins(0, 0, 6, 0)
+        self.list_lay.setSpacing(2)
+        list_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        list_scroll.setWidget(self.list_box)
+        list_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        list_scroll.setStyleSheet(SCROLL_STYLE)
+        list_scroll.viewport().setAutoFillBackground(False)
+        list_scroll.setFixedWidth(270)
+        self.list_scroll = list_scroll
+        left.addWidget(list_scroll, 1)
+        # список и центр — каждый в своей стеклянной панели (как карточки справа)
+        list_panel, lay = pagekit.glass_panel((8, 10, 4, 10))
+        lay.addLayout(left)
+        body.addWidget(list_panel)
+        # по центру — сцена и под ней название, описание, кнопки
+        center = QVBoxLayout()
+        center.setSpacing(12)
+        center.addStretch(1)  # сцена, название и кнопки — одним блоком по центру по высоте
+        self.stage = StageBox(self.picked)
+        center.addWidget(self.stage)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.pick_title = QLabel()
+        self.pick_title.setStyleSheet("font-size: 22px; font-weight: 600;")
+        head.addWidget(self.pick_title)
+        self.pick_chip = QLabel()
+        head.addWidget(self.pick_chip, alignment=Qt.AlignVCenter)
+        head.addStretch()
+        center.addLayout(head)
+        self.pick_desc = QLabel(objectName="dim", wordWrap=True)
+        self.pick_desc.setStyleSheet("font-size: 13px;")
+        center.addWidget(self.pick_desc)
+        facts = QHBoxLayout()
+        facts.setSpacing(10)
+        self.facts = [FactTile() for _ in range(4)]
+        for t in self.facts:
+            facts.addWidget(t)
+        facts.addStretch()
+        center.addLayout(facts)
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        self.btn_add = PillButton(tr("Добавить на рабочий стол"), accent=True)
+        self.btn_add.setFixedHeight(40)
+        self.btn_add.clicked.connect(lambda: self.toggle(self.picked))
+        self.btn_where = PillButton(tr("Показать где"))
+        self.btn_where.setFixedHeight(40)
+        self.btn_where.clicked.connect(self.show_where)
+        self.btn_remove = PillButton(tr("Убрать со стола"))
+        self.btn_remove.setFixedHeight(40)
+        self.btn_remove.clicked.connect(lambda: self.toggle(self.picked))
+        self.btn_set = PillButton(tr("Набор и копии"))
+        self.btn_set.setFixedHeight(40)
+        self.btn_set.setToolTip(tr("Набор: все такие виджеты, добавить ещё один"))
+        self.btn_set.clicked.connect(lambda: self.open_set(self.picked.key))
+        for b in (self.btn_add, self.btn_where, self.btn_remove, self.btn_set):
+            btns.addWidget(b)
+        btns.addStretch()
+        center.addLayout(btns)
+        center.addStretch(1)
+        center_panel, lay = pagekit.glass_panel((18, 16, 18, 16))
+        lay.addLayout(center)
+        body.addWidget(center_panel, 1)
+        # справа — настройки выбранного
+        self.opts_box = QWidget()
+        self.opts_lay = QVBoxLayout(self.opts_box)
+        self.opts_lay.setContentsMargins(0, 0, 6, 0)
+        self.opts_lay.setSpacing(12)
+        opts_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        opts_scroll.setWidget(self.opts_box)
+        opts_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        opts_scroll.setStyleSheet(SCROLL_STYLE)
+        opts_scroll.viewport().setAutoFillBackground(False)
+        opts_scroll.setFixedWidth(350)
+        body.addWidget(opts_scroll)
+        page_lay.addLayout(body, 1)
+        # внизу — что сейчас на рабочем столе
+        strip = QHBoxLayout()
+        strip.setSpacing(8)
+        strip.addWidget(QLabel(tr("Сейчас на рабочем столе"), objectName="dim"))
+        self.strip_box = QWidget()
+        self.strip_lay = QHBoxLayout(self.strip_box)
+        self.strip_lay.setContentsMargins(0, 0, 0, 0)
+        self.strip_lay.setSpacing(6)
+        strip_scroll = HScroll(widgetResizable=True, frameShape=QFrame.NoFrame)
+        strip_scroll.setWidget(self.strip_box)
+        strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        strip_scroll.setStyleSheet(SCROLL_STYLE)
+        strip_scroll.viewport().setAutoFillBackground(False)
+        strip_scroll.setFixedHeight(46)
+        strip.addWidget(strip_scroll, 1)
+        refresh = PillButton(tr("Обновить виджеты"))
+        refresh.setToolTip(tr("Виджеты съехали, пропали или зависли (например, после игры) — вернуть их\n"
+                              "на свои места, показать и перерисовать стекло. Ничего не сбрасывается."))
+        refresh.clicked.connect(self.refresh_widgets)
+        strip.addWidget(refresh)
+        page_lay.addLayout(strip)
+        self.gallery_sync()
+
+    def make_mods_pane(self):
+        """«Моды»: у модов-виджетов на сцене — настоящее превью (StageBox), как в разделе «Виджеты»."""
+        pane = self.mods_pane = page_mods.ModsPane(Switch, PillButton, self.mod_changed, Segmented)
+        pane.live_factory = StageBox
+        pane.on_live = lambda: QTimer.singleShot(0, self.refresh_previews)
+        if pane.sel_key is not None:  # мод уже выбран при сборке — показать его превью
+            pane.select(pane.sel_key)
+        return pane
+
+    def build_settings_pane(self, groups):
+        """«Настройки» в духе галереи: слева группы, по центру — виджет со стеклом по текущим настройкам
+        (меняешь ползунки — меняется он), справа — карточка выбранной группы (те же переключатели, что были)."""
+        pane = pagekit.ThreePane(options_width=500)  # ползунки стекла с подписями шире обычной колонки
+        # на сцене — «Вода»: превью — снимок, и часы на нём стояли бы на времени снимка
+        sample = next((c for c in widgets.ALL if c.key == "water"), widgets.ALL[0])
+        self.settings_stage = StageBox(sample)
+        head = pagekit.Head()
+        pane.center.addStretch(1)
+        pane.center.addWidget(self.settings_stage)
+        pane.center.addWidget(head)
+        pane.center.addStretch(1)
+        descs = {tr("Стекло виджетов"): tr("Так выглядят виджеты с текущим стеклом и темой — двигай ползунки справа."),
+                 tr("Запуск и работа"): tr("Запуск с Windows, игровой режим, стримы и скриншоты."),
+                 tr("Рабочий стол"): tr("Как виджеты стоят на рабочем столе."),
+                 tr("Программа"): tr("Язык и выход из программы.")}
+        looks = {tr("Запуск и работа"): ("#34c759", "power"), tr("Рабочий стол"): ("#2f6bff", "grid"),
+                 tr("Программа"): ("#8e8e9a", "gear"), tr("Стекло виджетов"): ("#36c6ff", "drop")}
+        subs = {tr("Запуск и работа"): tr("Windows, игры, стримы"), tr("Рабочий стол"): tr("Закрепить, магнит"),
+                tr("Программа"): tr("Язык, выход"), tr("Стекло виджетов"): tr("Тема, акрил, размытие")}
+        rows = []
+
+        def choose(i):
+            for j, (row, card) in enumerate(rows):
+                row.set_state(selected=(i == j))
+                card.setVisible(i == j)
+            title = rows[i][0].title
+            head.set(title, None, descs.get(title, ""))
+            config.section("app")["settings_pick"] = i
+
+        for card in groups:
+            title = card.layout().itemAt(0).widget().text()
+            color, glyph = looks.get(title, ("#8e8e9a", "gear"))
+            row = pagekit.ListRow(title, subs.get(title), pagekit.tile_icon(color, glyph))
+            row.clicked.connect(lambda _=False, i=len(rows): choose(i))
+            pane.list_lay.addWidget(row)
+            pane.opts_lay.addWidget(card)
+            rows.append((row, card))
+        pane.list_lay.addStretch()
+        # о программе — под списком: сборка, ошибка, поддержка
+        about, lay = pagekit.options_card("Liquid Desktop")
+        build = updater.local_build()
+        note = QLabel(tr("Сборка {}").format(build) if build else tr("Запущено из исходников"), objectName="dim")
+        note.setStyleSheet("font-size: 12px;")
+        lay.addWidget(note)
+        for text, fn in ((tr("Сообщить о баге"), bugreport.report_telegram), (tr("Поддержать автора"), bugreport.support)):
+            b = PillButton(text)
+            b.clicked.connect(lambda _=False, f=fn: f())
+            lay.addWidget(b)
+        pane.list_lay.addWidget(about)
+        pane.opts_lay.addStretch()
+        pick = config.section("app").get("settings_pick", len(rows) - 1)  # по умолчанию — «Стекло виджетов»
+        choose(pick if isinstance(pick, int) and 0 <= pick < len(rows) else len(rows) - 1)
+        return pane
+
+    def scroll_to_pick(self):
+        row = self.rows.get(self.picked.key) if hasattr(self, "rows") else None
+        if row is not None:  # выбранный в списке — на виду
+            self.list_scroll.ensureWidgetVisible(row, 0, 60)
+
+    def is_on(self, cls):
+        keys = self.set_keys(cls.key) if cls.key in widgets.COPYABLE else [cls.key]
+        return any(k in self.instances for k in keys)
+
+    def pick(self, cls):
+        """Выбрать виджет в списке: сцена, кнопки и настройки — его."""
+        self.picked = cls
+        config.section("app")["catalog_pick"] = cls.key
+        self.stage.preview.set_cls(cls)
+        self._set_key = None
+        self.gallery_sync()
+        # превью — сразу: очередь превью ждёт конца прокрутки списка и шага таймера (до 2 с пустой сцены)
+        QTimer.singleShot(0, lambda: self.stage.preview.refresh(bool(self.dark)))
+        self.refresh_previews()
+
+    def gallery_sync(self):
+        """Список, кнопки, полоса и настройки — по тому, что сейчас включено. Зовётся часто (refresh_counts):
+        перестраивает только то, что поменялось."""
+        if not hasattr(self, "list_lay"):
+            return
+        if self.picked not in widgets.ALL:  # мод выключили — выбрать первый
+            self.picked = widgets.ALL[0]
+            self.stage.preview.set_cls(self.picked)
+        keys = tuple(c.key for c in widgets.ALL)
+        if keys != self._gal_keys:
+            self._gal_keys = keys
+            while self.list_lay.count():
+                item = self.list_lay.takeAt(0)
+                if item.widget():
+                    item.widget().deleteLater()
+            self.rows = {}
+            self.group_heads = []  # (подпись, название группы, классы группы)
+            self.group_of = {}
+            for name, items in widget_groups():
+                head = GroupHead(name)
+                self.list_lay.addWidget(head)
+                self.group_heads.append((head, name, items))
+                for cls in items:
+                    self.group_of[cls.key] = name
+                    row = self.rows[cls.key] = WidgetRow(cls)
+                    row.clicked.connect(lambda _=False, c=cls: self.pick(c))
+                    self.list_lay.addWidget(row)
+            self.list_lay.addStretch()
+            self.filter_list(self.search.text())
+        for key, row in self.rows.items():
+            on, sel = self.is_on(row.cls), row.cls is self.picked
+            if (on, sel) != (row.on, row.selected):
+                row.on, row.selected = on, sel
+                row.update()
+        for head, name, items in self.group_heads:  # «3 / 11»: на столе из группы
+            head.set_counts(sum(1 for c in items if self.rows[c.key].on), len(items))
+        cls = self.picked
+        on = self.is_on(cls)
+        inst = self.instances.get(cls.key)
+        state = (cls.key, on, id(inst), tuple(sorted(self.instances)), skins.version)
+        if state == self._gal_state:
+            return
+        self._gal_state = state
+        self.pick_title.setText(cls.title)
+        self.pick_desc.setText(cls.description)
+        self.fill_facts(cls, inst)
+        acc = QColor(skins.ACCENT).lighter(130).name()
+        self.pick_chip.setText(f"<span style='color:{acc}'>●</span> " + (tr("На столе") if on else tr("Не на столе")))
+        copyable = cls.key in widgets.COPYABLE
+        self.btn_add.setVisible(inst is None)
+        self.btn_where.setVisible(inst is not None)
+        self.btn_remove.setVisible(inst is not None)
+        self.btn_set.setVisible(copyable)
+        self.fill_strip()
+        if self._set_key != (cls.key, id(inst)):
+            self._set_key = (cls.key, id(inst))
+            self.fill_options(cls, inst)
+
+    def filter_list(self, text):
+        """Поиск по названию и описанию; группы без совпадений прячутся целиком."""
+        q = text.strip().casefold().replace("ё", "е")
+        for head, name, items in getattr(self, "group_heads", []):
+            any_shown = False
+            for c in items:
+                hit = not q or q in f"{c.title} {c.description}".casefold().replace("ё", "е")
+                self.rows[c.key].setVisible(hit)
+                any_shown |= hit
+            head.setVisible(any_shown)
+
+    def fill_facts(self, cls, inst):
+        """Плитки под сценой: размер в клетках сетки, группа, копии или автор мода, сколько уже на столе."""
+        shapes = getattr(cls, "SHAPES", {}) or {}
+        cfg = config.section(cls.key)
+        wh = None
+        if shapes:
+            wh = shapes[cfg.get("shape") if cfg.get("shape") in shapes else next(iter(shapes))][1]
+        elif inst is not None:
+            wh = (inst.card().width(), inst.card().height())
+        else:
+            wh = getattr(self.stage.preview, "card_wh", None) if self.stage.preview.cls is cls else None
+        facts = []
+        if wh:
+            cells = lambda v: max(1, round((v + core.GAP) / (core.CELL + core.GAP)))  # noqa: E731
+            facts.append((f"{cells(wh[0])}×{cells(wh[1])}", tr("Размер")))
+        facts.append((self.group_of.get(cls.key, ""), tr("Группа")))
+        info = getattr(cls, "mod_info", None)
+        if info:
+            facts.append((info.get("author", "") or "—", tr("Автор мода")))
+        elif cls.key in widgets.COPYABLE:
+            keys = self.set_keys(cls.key)
+            facts.append((str(len(keys)), tr("Копий в наборе")))
+        n = len(self.instances)
+        facts.append((str(n), tr("Всего на столе")))
+        for tile, fact in zip(self.facts, facts + [None] * len(self.facts)):
+            tile.setVisible(fact is not None)
+            if fact is not None:
+                tile.set(*fact)
+
+    def fill_strip(self):
+        while self.strip_lay.count():
+            item = self.strip_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        order = {c.key: i for i, c in enumerate(widgets.ALL)}
+        for key in sorted(self.instances, key=lambda k: (order.get(k.rsplit("_", 1)[0], order.get(k, 999)), k)):
+            w = self.instances[key]
+            base = next((c for c in widgets.ALL if c.key == key), None) \
+                or widgets.COPYABLE.get(key.rsplit("_", 1)[0])
+            if base is None:
+                continue
+            text = w.title if key == base.key else f"{base.title} {key.rsplit('_', 1)[1]}"
+            chip = IconChip(base.copy_of or base.key, text)
+            chip.clicked.connect(lambda _=False, c=base: self.pick(c))
+            self.strip_lay.addWidget(chip)
+        if not self.instances:
+            self.strip_lay.addWidget(QLabel(tr("пока пусто — выбери виджет слева и добавь"), objectName="dim"))
+        self.strip_lay.addStretch()
+
+    def fill_options(self, cls, inst):
+        """Настройки выбранного виджета — то, что было в меню по правому клику, но прямо в каталоге."""
+        while self.opts_lay.count():
+            item = self.opts_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        cfg = config.section(cls.key)
+        shapes = getattr(cls, "SHAPES", {}) or {}
+        if len(shapes) >= 2:
+            card, lay = section_card(tr("Вид"))
+            cur = cfg.get("shape") if cfg.get("shape") in shapes else next(iter(shapes))
+            seg = Segmented([(n, t) for n, (t, _) in shapes.items()], cur)
+            seg.changed.connect(lambda n, c=cls: self.set_widget_shape(c, n))
+            lay.addWidget(seg)
+            self.opts_lay.addWidget(card)
+        if inst is not None and inst.resizable() and inst.base:
+            card, lay = section_card(tr("Размер"))
+            cur = min(DesktopWidget.SIZES, key=lambda k: abs(k - inst.scale()))
+            seg = Segmented([(str(k), f"{k * 100:.0f}") for k in DesktopWidget.SIZES], str(cur))
+            seg.changed.connect(lambda v, w=inst: w.set_scale(float(v)))
+            lay.addWidget(seg)
+            note = QLabel(tr("в процентах · на виджете: Ctrl + колесо мыши"), objectName="dim")
+            note.setStyleSheet("font-size: 12px;")
+            lay.addWidget(note)
+            self.opts_lay.addWidget(card)
+        card, lay = section_card(tr("Стекло"))
+        cur = cfg.get("theme", config.section("app").get("theme", "auto"))
+        seg = Segmented([("auto", tr("Авто")), ("light", tr("Светлое")), ("dark", tr("Тёмное"))],
+                        cur if cur in ("auto", "light", "dark") else "auto")
+        seg.changed.connect(lambda n, c=cls: self.set_widget_glass(c, n))
+        lay.addWidget(seg)
+        self.opts_lay.addWidget(card)
+        # свои пункты виджета (город погоды, норма воды, вход в Spotify…) — из его меню
+        self._own_menu = None
+        if inst is not None:
+            menu = QMenu(self)
+            try:
+                inst.add_actions(menu)
+            except Exception as err:
+                applog.error(f"main.fill_options {cls.key}", err)
+            acts = [a for a in menu.actions() if not a.isSeparator() and a.text()]
+            if acts:
+                self._own_menu = menu
+                card, lay = section_card(cls.title)
+                for a in acts:
+                    lay.addWidget(self.action_row(a))
+                self.opts_lay.addWidget(card)
+        else:
+            note = QLabel(tr("Остальные настройки появятся, когда виджет будет на рабочем столе."),
+                          objectName="dim", wordWrap=True)
+            note.setStyleSheet("font-size: 12px; padding: 0 4px;")
+            self.opts_lay.addWidget(note)
+        self.opts_lay.addWidget(self.hints_card(cls, inst))
+        group = self.group_of.get(cls.key)
+        mates = [c for name, items in widget_groups() if name == group for c in items if c is not cls]
+        if mates:  # соседи по группе — перейти к ним одним нажатием
+            card, lay = section_card(tr("Ещё в группе «{}»").format(group))
+            grid = QGridLayout()
+            grid.setSpacing(6)
+            for i, c in enumerate(mates[:8]):
+                chip = IconChip(c.copy_of or c.key, c.title)
+                chip.setMinimumWidth(0)
+                chip.setMaximumWidth(150)
+                chip.clicked.connect(lambda _=False, c=c: self.pick(c))
+                grid.addWidget(chip, i // 2, i % 2)
+            lay.addLayout(grid)
+            self.opts_lay.addWidget(card)
+        self.opts_lay.addStretch()
+
+    def hints_card(self, cls, inst):
+        """«Как пользоваться»: что умеет именно этот виджет на рабочем столе (по тому, что он переопределяет)."""
+        card, lay = section_card(tr("Как пользоваться"))
+        hints = [tr("Перетащи мышью — магнит выровняет по соседям"), tr("Правый клик — меню виджета")]
+        if cls.double_click is not DesktopWidget.double_click:
+            hints.append(tr("Двойной клик — открыть то, что показывает"))
+        if cls.swiping is not DesktopWidget.swiping:
+            hints.append(tr("Свайп вбок — листать"))
+        if inst is not None and inst.resizable():
+            hints.append(tr("Ctrl + колесо мыши — размер"))
+        acc = QColor(skins.ACCENT).lighter(130).name()
+        for h in hints:
+            lab = QLabel(f"<span style='color:{acc}'>●</span>&nbsp; {h}", wordWrap=True)
+            lab.setStyleSheet("font-size: 12px;")
+            lay.addWidget(lab)
+        return card
+
+    def action_row(self, a):
+        """Пункт меню виджета как строка настроек: подменю — кнопка со списком, галочка — переключатель,
+        простой пункт — кнопка."""
+        text = a.text().replace("&", "")
+        if a.menu() is not None:
+            b = PillButton(text + "  ▾")
+            b.clicked.connect(lambda _=False, m=a.menu(), btn=b: m.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4))))
+            return b
+        if a.isCheckable():
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            lab = QLabel(text, wordWrap=True)
+            h.addWidget(lab, 1)
+            sw = Switch()
+            sw.set_quiet(a.isChecked())
+            sw.clicked.connect(lambda _=False, act=a: act.trigger())
+            h.addWidget(sw)
+            row.setEnabled(a.isEnabled())
+            return row
+        if not a.isEnabled():  # подсказка в меню (серый пункт) — просто текст
+            lab = QLabel(text, objectName="dim", wordWrap=True)
+            lab.setStyleSheet("font-size: 12px;")
+            return lab
+        b = PillButton(text)
+        b.clicked.connect(lambda _=False, act=a: (act.trigger(), self.after_action()))
+        return b
+
+    def after_action(self):
+        """Пункт виджета что-то поменял (вид, город…) — превью и настройки обновить."""
+        self._set_key = None
+        QTimer.singleShot(300, self.gallery_sync)
+        QTimer.singleShot(300, self.refresh_previews)
+
+    def set_widget_shape(self, cls, name):
+        inst = self.instances.get(cls.key)
+        if inst is not None:
+            inst.set_shape(name)
+        else:
+            config.section(cls.key)["shape"] = name
+            config.save()
+        self._set_key = None
+        self.gallery_sync()
+        self.refresh_previews()
+
+    def set_widget_glass(self, cls, name):
+        inst = self.instances.get(cls.key)
+        if inst is not None:
+            inst.set_theme(name)
+        else:
+            config.section(cls.key)["theme"] = name
+            config.save()
+        self.refresh_previews()
+
+    def show_where(self):
+        """Где этот виджет: мигнуть им три раза (прозрачностью окна) — видно, даже если рядом много других."""
+        w = self.instances.get(self.picked.key)
+        if w is None or not w.isVisible():
+            return
+        steps = [0.25, 1.0, 0.25, 1.0, 0.25, 1.0]
+        for i, op in enumerate(steps):
+            QTimer.singleShot(180 * i, lambda o=op, w=w: w.setWindowOpacity(o) if w.isVisible() else None)
 
     def closed(self, w):
         if self.quitting:
@@ -1898,7 +3105,7 @@ class AddTile(QWidget):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         dark = bool(self.window().dark)
         hover = self.underMouse()
-        th = glass.THEMES[dark]
+        th = glass.CATALOG_THEMES[dark]
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         p.setBrush(css_color(th["cardhover" if hover else "card"]))
         pen = QPen(QColor(255, 255, 255, 90 if dark else 210), 1.4, Qt.DashLine)
@@ -2100,6 +3307,23 @@ def setup_log():
     return log
 
 
+_INSTANCE = None
+
+
+def claim_instance(name):
+    """Именованный мьютекс — сразу при старте, до загрузки: сервер-сокет первая копия поднимает только через несколько
+    секунд, и при входе в Windows вторая копия (Планировщик + запись Run) успевала проскочить проверку — на столе
+    оказывалось по два виджета и острова друг на друге. True — мы первые. Мьютекс живёт, пока жив процесс."""
+    global _INSTANCE
+    if _EARLY:  # мьютекс уже взят в начале файла (запуск из автозапуска)
+        return True
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    _INSTANCE = k.CreateMutexW(None, False, name)
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
 def already_running():
     """Уже запущено? Тогда передать той копии команду: по умолчанию «открыть окно»;
     main.py --cmd snap — показать виджеты снимкам экрана на несколько секунд; --cmd edit / pin — «Двигать» / «Готово»."""
@@ -2107,13 +3331,19 @@ def already_running():
     if "--tray" in sys.argv and "--cmd" not in sys.argv:
         # автозапуск: Планировщик и запись Run могут запустить нас дважды — вторая копия окно не открывает
         cmd = "ping"
-    sock = QLocalSocket()
-    sock.connectToServer(SERVER)
-    if sock.waitForConnected(300):
-        sock.write(cmd.encode())
-        sock.waitForBytesWritten(300)
-        return True
-    return False
+    first = claim_instance(MUTEX)
+    # другая копия ещё загружается — её сервер появится позже: команду ждём до 20 с, автозапуск просто выходит
+    tries = 1 if first or cmd == "ping" else 40
+    for _ in range(tries):
+        sock = QLocalSocket()
+        sock.connectToServer(SERVER)
+        if sock.waitForConnected(300):
+            sock.write(cmd.encode())
+            sock.waitForBytesWritten(300)
+            return True
+        if tries > 1:
+            time.sleep(0.2)
+    return not first
 
 
 def autostart_enabled():
@@ -2141,6 +3371,7 @@ def set_autostart(on):
 
 
 TASK_NAME = "LiquidDesktop Widgets"
+MUTEX = r"Local\LiquidDesktop.Widgets"
 
 
 def _logon_task(on):
@@ -2280,12 +3511,18 @@ def main():
                 break
             probe.abort()
             time.sleep(0.1)
+        for _ in range(50):  # и пока не отпустит мьютекс (процесс ещё завершается)
+            if claim_instance(MUTEX):
+                break
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(_INSTANCE))
+            time.sleep(0.1)
     elif already_running():
         return
     setup_log()  # после проверки: вторая копия (просит открыть окно и выходит) журнал не трогает
     _app = config.section("app")
     skins.apply(_app.get("skin", "liquid"), _app.get("custom_skin"), skins.glow_size_of(_app, _app.get("skin", "liquid")))
-    core.GLASS_HZ = 120 if _app.get("boost_refresh") else 30  # «Повышенное обновление»
+    core.GLASS_HZ = 60 if _app.get("boost_refresh") else 30  # «Повышенное обновление»: 60 к/с
+    glass.DESK_MAX_AGE = 0.02 if _app.get("boost_refresh") else 0.06
     applog.log_screens(app)
     app.setQuitOnLastWindowClosed(False)
     app.setFont(QFont("Segoe UI", 10))
@@ -2331,6 +3568,8 @@ def main():
             pass
         elif cmd.startswith("cfg "):  # остров меняет таймер / «Фокус»: {"section", "set": {ключ: значение, None — убрать}}
             apply_cfg(cmd[4:])
+        elif cmd.startswith("theme ") and cmd[6:] in ("auto", "dark", "light"):  # тема стекла всех виджетов (проверки)
+            catalog.set_theme_all(cmd[6:])
         elif cmd in ("edit", "pin"):
             catalog.set_editing(cmd == "edit")
         elif cmd.startswith("section "):  # остров: «Настройки…» — открыть общее окно на его разделе
@@ -2359,7 +3598,8 @@ def main():
     menu.addAction(tr("Открыть"), catalog.open)
     core.skin_menu(menu)
     menu.addAction(tr("Обновить виджеты"), catalog.refresh_widgets)
-    menu.addAction(tr("Сообщить об ошибке"), bugreport.report)
+    menu.addAction(tr("Сообщить об ошибке"), lambda: bugreport.report_zip(tray))
+    menu.addAction(tr("Сообщить на GitHub"), bugreport.report)
     menu.addAction(tr("Поддержать автора"), bugreport.support)
     sep = menu.addSeparator()
     menu.addAction(tr("Выход"), catalog.quit)

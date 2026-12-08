@@ -16,8 +16,9 @@ class NotesWidget(DesktopWidget):
     def __init__(self, **kw):
         super().__init__(**kw)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 12, 16, 14)
+        lay.setContentsMargins(18, 14, 18, 14)
         head = QLabel(tr("Заметки"))
+        head.setFixedHeight(22)
         head.setStyleSheet("font-size: 16px; font-weight: 600;")
         lay.addWidget(head)
         self.edit = QPlainTextEdit(self.cfg.get("text", ""))

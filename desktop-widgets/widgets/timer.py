@@ -98,7 +98,9 @@ class TimerWidget(DesktopWidget):
         interval = 100 if busy else 1000
         if self.timer.interval() != interval:
             self.timer.setInterval(interval)
-        self.update()
+        # стоит на паузе — картинка та же: раньше перерисовывался раз в секунду без изменений
+        if self.done_at or self.layer_key() != getattr(self, "_drawn", None):
+            self.update()
 
     def push_interval(self):
         return 250 if (self.running() or self.done_at) else 1000
@@ -149,10 +151,21 @@ class TimerWidget(DesktopWidget):
 
     # ---------- рисование ----------
 
+    def layer_key(self):
+        """Что видно на таймере, кроме стекла: пока это то же — содержимое кладётся готовой картинкой
+        (core.paint_layer). Мигание в конце — каждый кадр своё (None — рисовать как есть)."""
+        if self.done_at:
+            return None
+        left = self.remaining()
+        total = self.cfg["duration"] if not self.running() else max(self.cfg["duration"], left)
+        return (mmss(left), self.running(), "left" in self.cfg, int(1440 * left / total) if total else 0)
+
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        self._drawn = self.layer_key()
+        self.paint_layer(self._drawn, self._content)
+
+    def _content(self, p):
         r = QRectF(self.card())
         dark = bool(self.dark)
         fg = QColor("#ededf0") if dark else QColor("#151517")

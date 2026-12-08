@@ -11,6 +11,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 
 from core import DesktopWidget, activity, grid, open_uri
+from widgets import kit
 
 HOSTS = [("Google", "google.com", 443), ("Cloudflare", "1.1.1.1", 443), ("Steam", "steamcommunity.com", 443)]
 SAMPLES = 30  # по 2 с — минута
@@ -97,25 +98,9 @@ class PingWidget(DesktopWidget):
         if self.history.count(None) == SAMPLES and best is None and not any(self.last):
             chip, color = tr("меряю…"), QColor("#9aa0aa")
 
-        title = QFont("Segoe UI Semibold")
-        title.setPixelSize(15)
-        p.setFont(title)
-        p.setPen(fg)
-        p.drawText(QRectF(r.left(), r.top(), r.width(), 20), Qt.AlignLeft | Qt.AlignVCenter, tr("Пинг"))
-        cf = QFont("Segoe UI Semibold")
-        cf.setPixelSize(11)
-        cw = QFontMetricsF(cf).horizontalAdvance(chip) + 24
-        pill = QRectF(r.right() - cw, r.top(), cw, 20)
-        bg = QColor(color)
-        bg.setAlpha(55 if dark else 70)
-        p.setPen(Qt.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(pill, 10, 10)
-        p.setBrush(color)
-        p.drawEllipse(QRectF(pill.left() + 8, pill.center().y() - 3.5, 7, 7))
-        p.setFont(cf)
-        p.setPen(color.lighter(130) if dark else color.darker(170))
-        p.drawText(pill.adjusted(19, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, chip)
+        card = QRectF(self.card())
+        cw = kit.chip(p, card, chip, color, dark)  # шапка и плашка — как у остальных виджетов (kit)
+        kit.text(p, QRectF(r.left(), card.top() + 14, r.width() - cw - 6, 22), tr("Пинг"), fg, 16, "Segoe UI Semibold", elide=True)
 
         num = QFont("Bahnschrift SemiBold")
         small = QFont("Segoe UI")
@@ -124,7 +109,7 @@ class PingWidget(DesktopWidget):
             num.setPixelSize(40)
             p.setFont(num)
             p.setPen(fg)
-            p.drawText(QRectF(r.left(), r.top() + 34, r.width(), 50), Qt.AlignLeft | Qt.AlignVCenter,
+            p.drawText(QRectF(r.left(), r.top() + 36, r.width(), 50), Qt.AlignLeft | Qt.AlignVCenter,
                        f"{best:.0f}" if best is not None else "—")
             p.setFont(small)
             p.setPen(dim)
@@ -140,15 +125,18 @@ class PingWidget(DesktopWidget):
             v = self.last[i]
             x = r.left() + i * col_w
             p.setFont(num)
-            p.setPen((quality(v)[1] if dark else quality(v)[1].darker(150)) if v is not None else dim)  # на светлом — темнее, иначе жёлтое не видно
-            p.drawText(QRectF(x, r.top() + 28, col_w, 24), Qt.AlignLeft | Qt.AlignVCenter,
+            p.setPen(fg if v is not None else dim)  # цифры — цветом текста, как у остальных; качество — точкой у подписи
+            p.drawText(QRectF(x, r.top() + 30, col_w, 24), Qt.AlignLeft | Qt.AlignVCenter,
                        tr("{:.0f} мс").format(v) if v is not None else "—")
+            p.setPen(Qt.NoPen)
+            p.setBrush(quality(v)[1] if v is not None else dim)
+            p.drawEllipse(QRectF(x, r.top() + 58.5, 7, 7))
             p.setFont(small)
             p.setPen(dim)
-            p.drawText(QRectF(x, r.top() + 52, col_w, 14), Qt.AlignLeft | Qt.AlignVCenter, name)
+            p.drawText(QRectF(x + 12, r.top() + 55, col_w - 12, 14), Qt.AlignLeft | Qt.AlignVCenter, name)
 
         # график лучшей задержки за минуту
-        g = QRectF(r.left(), r.top() + 74, r.width(), r.bottom() - r.top() - 74)
+        g = QRectF(r.left(), r.top() + 78, r.width(), r.bottom() - r.top() - 78)
         vals = list(self.history)
         known = [v for v in vals if v is not None]
         top = max(max(known) * 1.2 if known else 100, 60)

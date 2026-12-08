@@ -9,9 +9,29 @@ import os
 for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):  # numpy без лишнего пула потоков
     os.environ.setdefault(_var, "1")
 
+# Автозапуск двойной: задача Планировщика (сразу при входе) и запись Run (запасная, Windows запускает её позже).
+# Копия из автозапуска, которая видит, что программа уже запущена или ещё запускается, выходит здесь — до
+# загрузки Qt и numpy, за доли секунды. Раньше проверка была только через сокет, а его первая копия поднимает
+# через несколько секунд загрузки — при старте Windows вторая проскакивала, и работали две копии друг на друге.
+import ctypes as _ct  # noqa: E402
+import sys as _sys  # noqa: E402
+_EARLY = None
+if "--cmd" not in _sys.argv and "--restart" not in _sys.argv:
+    _k = _ct.WinDLL("kernel32", use_last_error=True)
+    _k.CreateMutexW.restype = _ct.c_void_p
+    _k.CreateMutexW.argtypes = [_ct.c_void_p, _ct.c_bool, _ct.c_wchar_p]
+    _EARLY = _k.CreateMutexW(None, False, r"Local\LiquidDesktop.Island")
+    if _ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        _sys.exit(0)
+
+import ctypes  # noqa: E402
 import sys  # noqa: E402
 import subprocess  # noqa: E402
 import time  # noqa: E402
+import warnings  # noqa: E402
+# pycaw на каждом опросе громкости ругается на устройства без имени (в песочнице, у виртуальных звуковых) —
+# это не ошибка, а лог забивало каждые 5 с
+warnings.filterwarnings("ignore", message="COMError attempting to get property")
 import winreg  # noqa: E402
 
 from PySide6.QtCore import QPointF, QRectF, Qt  # noqa: E402
@@ -78,6 +98,24 @@ def set_autostart(on):
         pass
 
 
+_INSTANCE = None
+MUTEX = "Local\\LiquidDesktop.Island"
+
+
+def claim_instance(name):
+    """Именованный мьютекс — сразу при старте, до загрузки: сервер-сокет первая копия поднимает только через несколько
+    секунд, и при входе в Windows вторая копия (Планировщик + запись Run) успевала проскочить проверку — на столе
+    оказывалось по два виджета и острова друг на друге. True — мы первые. Мьютекс живёт, пока жив процесс."""
+    global _INSTANCE
+    if _EARLY:  # мьютекс уже взят в начале файла (запуск из автозапуска)
+        return True
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    _INSTANCE = k.CreateMutexW(None, False, name)
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -92,13 +130,26 @@ def main():
                 break
             probe.abort()
             time.sleep(0.1)
-    sock = QLocalSocket()
-    sock.connectToServer(SERVER)
-    if "--restart" not in sys.argv and sock.waitForConnected(300):  # уже запущен — передать команду и выйти
-        if cmd:
-            sock.write(cmd.encode())
-            sock.waitForBytesWritten(300)
-        return
+        for _ in range(50):  # и пока не отпустит мьютекс (процесс ещё завершается)
+            if claim_instance(MUTEX):
+                break
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(_INSTANCE))
+            time.sleep(0.1)
+    else:
+        first = claim_instance(MUTEX)
+        # другая копия ещё загружается — сервер появится позже: команду ждём до 20 с, без команды просто выходим
+        for _ in range(1 if first or not cmd else 40):
+            sock = QLocalSocket()
+            sock.connectToServer(SERVER)
+            if sock.waitForConnected(300):  # уже запущен — передать команду и выйти
+                if cmd:
+                    sock.write(cmd.encode())
+                    sock.waitForBytesWritten(300)
+                return
+            if not first:
+                time.sleep(0.2)
+        if not first:
+            return
 
     setup_log()  # после проверки: команды вроде --cmd snap — не запуск острова, в лог их не пишем
     import applog
@@ -130,6 +181,8 @@ def main():
                     island.on_screenshot()
                 elif text == "quit":  # выключили в настройках виджетов («Динамический остров» — выкл)
                     quit_by_user()
+                elif text == "peek weather":  # служебная: раскрыть погоду, как клик по пилюле (проверка анимации)
+                    island.open_weather_pill()
                 parts.clear()
                 s.deleteLater()  # иначе у каждого подключения остаются дескрипторы Windows и память
 

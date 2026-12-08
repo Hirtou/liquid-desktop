@@ -34,15 +34,52 @@ HEADERS = {"User-Agent": "DesktopWidgets/1.0 (personal lyrics widget)"}
 TIME = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 
 
+WORD = re.compile(r"<(\d+):(\d+(?:\.\d+)?)>")
+
+
+def split_words(raw):
+    """Строка расширенного LRC «<00:12.00>Hello <00:12.50>world» -> (чистый текст, [[время, c0, c1]]).
+    c0..c1 — где слово в чистом тексте; без меток у слов — (текст, None)."""
+    parts = WORD.split(raw)
+    if len(parts) == 1:
+        return raw.strip(), None
+    clean, marks = parts[0], []
+    for i in range(1, len(parts), 3):
+        marks.append((int(parts[i]) * 60 + float(parts[i + 1]), len(clean)))
+        clean += parts[i + 2]
+    lead = len(clean) - len(clean.lstrip())
+    text = clean.strip()
+    pos = [max(0, min(len(text), c - lead)) for _, c in marks]
+    words = []
+    for j, (t, _) in enumerate(marks):
+        c0 = pos[j]
+        c1 = pos[j + 1] if j + 1 < len(marks) else len(text)
+        while c1 > c0 and text[c1 - 1].isspace():
+            c1 -= 1
+        words.append([t, c0, c1])  # пустое слово в конце — метка «строка допета»
+    return text, words
+
+
 def parse_lrc(text):
-    """«[01:02.34] строка» -> [(секунды, строка)], по времени."""
+    """«[01:02.34] строка» -> ([(секунды, строка)], [время слов строки или None]), по времени."""
     out = []
     for line in (text or "").splitlines():
         stamps = TIME.findall(line)
-        words = TIME.sub("", line).strip()
+        words, marks = split_words(TIME.sub("", line))
         for m, s in stamps:
-            out.append((int(m) * 60 + float(s), words))
+            out.append((int(m) * 60 + float(s), words, marks))
     out.sort(key=lambda x: x[0])
+    return [(t, w) for t, w, _ in out], [m for _, _, m in out]
+
+
+def pack(d):
+    """Ответ LRCLIB -> {"synced", "plain", "instrumental"[, "words"]}."""
+    synced, words = parse_lrc(d.get("syncedLyrics"))
+    out = {"synced": synced,
+           "plain": [l.strip() for l in (d.get("plainLyrics") or "").splitlines()],
+           "instrumental": bool(d.get("instrumental"))}
+    if any(words):
+        out["words"] = words
     return out
 
 
@@ -110,10 +147,7 @@ def search_q(q, title, duration):
     if not found:
         return None
     found.sort(key=lambda f: (not f.get("syncedLyrics"), abs((f.get("duration") or 0) - duration)))
-    d = found[0]
-    return {"synced": parse_lrc(d.get("syncedLyrics")),
-            "plain": [l.strip() for l in (d.get("plainLyrics") or "").splitlines()],
-            "instrumental": bool(d.get("instrumental"))}
+    return pack(found[0])
 
 
 def fetch_one(artist, title, duration):
@@ -135,9 +169,7 @@ def fetch_one(artist, title, duration):
         d = found[0] if found else d
     if d is None:
         return None
-    return {"synced": parse_lrc(d.get("syncedLyrics")),
-            "plain": [l.strip() for l in (d.get("plainLyrics") or "").splitlines()],
-            "instrumental": bool(d.get("instrumental"))}
+    return pack(d)
 
 
 class Cache:
@@ -181,6 +213,35 @@ class Cache:
 
 _LAYOUTS = {}  # раскладки текущих строк (см. _karaoke)
 
+# слово — латиница/кириллица подряд; иероглифы, кана, хангыль — по одному знаку (у них нет пробелов)
+CJK = "぀-ヿ㐀-鿿가-힯"
+TOKEN = re.compile(rf"[{CJK}]|[^\s{CJK}]+")
+VOWELS = re.compile(r"(?i)[aeiouyäöüáéíóúàèìòùâêîôûãõåæœøаеёиоуыэюяіїє]+")
+SYLLABLE = 0.62  # самое долгое на слог, с: дальше до следующей строки — проигрыш, строка уже спета
+
+
+def _x(line, i):
+    """Край i-й буквы в строчке, px (PySide отдаёт то число, то пару)."""
+    v = line.cursorToX(i)
+    return v[0] if isinstance(v, tuple) else v
+
+
+def estimate_words(text, t0, t1):
+    """Меток у слов нет — делим время строки по слогам: длинное слово заливается дольше короткого.
+    Строка поётся не до самой следующей: после неё бывает проигрыш, поэтому слогу не больше SYLLABLE."""
+    tokens = [(m.start(), m.end(), m.group()) for m in TOKEN.finditer(text)]
+    if not tokens:
+        return []
+    weights = [max(1, len(VOWELS.findall(w))) + 0.3 for _, _, w in tokens]
+    total = sum(weights)
+    span = min((t1 - t0) * 0.92, total * SYLLABLE)
+    out, s = [], t0
+    for (c0, c1, _), w in zip(tokens, weights):
+        e = s + span * w / total
+        out.append((s, e, c0, c1))
+        s = e
+    return out
+
 
 class LyricsWidget(DesktopWidget):
     key = "lyrics"
@@ -201,6 +262,7 @@ class LyricsWidget(DesktopWidget):
         self.offset = 0.0       # плавная прокрутка: где сейчас «якорь» (px от начала текста)
         self.offset_to = 0.0
         self.layout_key, self.slots = None, []  # раскладка строк: [(верх, высота)] для текущей ширины
+        self.word_key, self.word_times = None, []  # время слов текущей строки (см. karaoke)
         self.cover_key, self.cover_img, self.color = None, None, None
         self.loaded.connect(self.on_loaded)
         Media.get().changed.connect(self.on_state)
@@ -269,7 +331,7 @@ class LyricsWidget(DesktopWidget):
         else:
             self.lyrics, self.status = found, "ok"
         self.index = -1
-        self.layout_key = None
+        self.layout_key = self.word_key = None
         self.sync()
         self.update()
 
@@ -342,13 +404,36 @@ class LyricsWidget(DesktopWidget):
         return top + h / 2
 
     def karaoke(self):
-        """Доля спетого в текущей строке 0..1 (только у синхронного текста), иначе None."""
+        """Докуда спета текущая строка — позиция в её тексте (дробная, в символах); только у синхронного
+        текста, иначе None. Слово заливается за своё время: по меткам слов, если они есть, иначе по оценке."""
         if not self.lyrics or not self.lyrics["synced"] or self.index < 0:
             return None
+        key = (self.song, self.index)
+        if self.word_key != key:
+            self.word_key, self.word_times = key, self._word_times(self.index)
+        pos = self.position() + LEAD
+        for s, e, c0, c1 in self.word_times:
+            if pos < s:
+                return float(c0)
+            if pos < e:
+                return c0 + (c1 - c0) * (pos - s) / max(0.01, e - s)
+        return float(len(self.lyrics["synced"][self.index][1]))
+
+    def _word_times(self, idx):
+        """[(начало, конец, c0, c1)] слов строки idx."""
         synced = self.lyrics["synced"]
-        t0 = synced[self.index][0]
-        t1 = synced[self.index + 1][0] if self.index + 1 < len(synced) else t0 + 4
-        return max(0.0, min(1.0, (self.position() + LEAD - t0) / max(0.3, t1 - t0)))
+        t0, text = synced[idx]
+        t1 = synced[idx + 1][0] if idx + 1 < len(synced) else t0 + 4
+        words = self.lyrics.get("words")
+        marks = words[idx] if words and idx < len(words) else None
+        if marks:  # точные метки из расширенного LRC
+            out = []
+            for j, (s, c0, c1) in enumerate(marks):
+                e = marks[j + 1][0] if j + 1 < len(marks) else min(t1, s + 1.5)
+                if c1 > c0:
+                    out.append((s, max(s, e), c0, c1))
+            return out
+        return estimate_words(text, t0, t1)
 
     # ---------- анимация ----------
 
@@ -377,10 +462,30 @@ class LyricsWidget(DesktopWidget):
             self.anim.stop()
         if hidden:
             return  # откроют — Activity сам перерисует виджет целиком
+        if not scrolling and not self.dots_now():
+            # заливка стоит (между словами, строка уже спета, обычный текст без времени) — кадр не нужен
+            if self.frame_key() == getattr(self, "drawn_key", None):
+                if playing and self.lyrics and self.lyrics["synced"] and self.index >= 0 \
+                        and self.word_key == (self.song, self.index) and self.word_times \
+                        and self.position() + LEAD >= self.word_times[-1][1]:
+                    self.anim.stop()  # строка допета: дальше всё сделает sync() к следующей
+                return
         # шапка (обложка, название) от кадра к кадру не меняется — перерисовываем только строки
         k = self.scale()
         body = self.body_rect().adjusted(-2, -2, 2, 2)
         self.update(QRectF(body.topLeft() * k, body.bottomRight() * k).toAlignedRect())
+
+    def dots_now(self):
+        """Сейчас пауза без слов — «точки» дышат, кадры нужны."""
+        lines = self.lines()
+        return self.status == "ok" and bool(lines) and (
+            self.index < 0 or (self.index < len(lines) and lines[self.index].strip() in ("", "♪")))
+
+    def frame_key(self):
+        """Что видно в строках: если не поменялось с прошлого кадра — рисовать нечего."""
+        fill = self.karaoke()
+        return (self.song, self.index, round(self.offset, 1), None if fill is None else round(fill, 2),
+                bool(self.dark))
 
     def double_click(self):
         open_player(self.state)
@@ -396,20 +501,36 @@ class LyricsWidget(DesktopWidget):
         fg = QColor("#ededf0") if dark else QColor("#151517")
         dim = QColor(fg)
         dim.setAlpha(130)
-        clip = QPainterPath()
-        clip.addRoundedRect(r, RADIUS, RADIUS)
-        p.setClipPath(clip)
-        if self.color is not None:  # мягкая подсветка цветом обложки сверху, как у плеера
-            glow = QLinearGradient(r.topLeft(), r.bottomLeft())
-            c1, c2 = QColor(self.color), QColor(self.color)
-            c1.setAlpha(110 if dark else 80)
-            c2.setAlpha(0)
-            glow.setColorAt(0, c1)
-            glow.setColorAt(0.75, c2)
-            p.fillRect(r, glow)
-
         s = self.state
-        self._header(p, r, s, fg, dim)
+        # подсветка цветом обложки и шапка (обложка, песня, исполнитель) от кадра к кадру те же — готовой
+        # картинкой: раньше каждый кадр (до 60 в секунду при прокрутке) заново шли скруглённая обрезка,
+        # градиент и сглаженное уменьшение обложки (~0.8 с главного потока за 20 с, замер 08.12.2026)
+        img = s.get("cover") if s else None
+        dpr = self.devicePixelRatioF()
+        hkey = (s.get("key") if s else None, img.cacheKey() if img is not None else 0,
+                self.color.rgba() if self.color is not None else None, dark, r.size().toTuple(), dpr)
+        if getattr(self, "_head_key", None) != hkey:
+            self._head_key = hkey
+            pix = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.transparent)
+            q = QPainter(pix)
+            q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+            clip = QPainterPath()
+            clip.addRoundedRect(r, RADIUS, RADIUS)
+            q.setClipPath(clip)
+            if self.color is not None:  # мягкая подсветка цветом обложки сверху, как у плеера
+                glow = QLinearGradient(r.topLeft(), r.bottomLeft())
+                c1, c2 = QColor(self.color), QColor(self.color)
+                c1.setAlpha(110 if dark else 80)
+                c2.setAlpha(0)
+                glow.setColorAt(0, c1)
+                glow.setColorAt(0.75, c2)
+                q.fillRect(r, glow)
+            self._header(q, r, s, fg, dim)
+            q.end()
+            self._head_pix = pix
+        p.drawPixmap(0, 0, self._head_pix)
         body = self.body_rect()
         msg = None
         if not s or "key" not in s:
@@ -431,13 +552,26 @@ class LyricsWidget(DesktopWidget):
             return
 
         # текст рисуем в отдельную картинку и гасим её края градиентом — строки мягко тают вверху и внизу
+        self.drawn_key = self.frame_key()
         dpr = self.devicePixelRatioF() * self.scale()
-        pix = QPixmap(int(body.width() * dpr) + 2, int(body.height() * dpr) + 2)
+        size = (int(body.width() * dpr) + 2, int(body.height() * dpr) + 2)
+        # остальные строки, пока текст не едет, от кадра к кадру те же — их слой рисуем раз на строку песни,
+        # а каждый кадр — только текущую строку (заливку) и «точки»
+        skey = (self.song, self.index, round(self.offset, 1), size, round(dpr, 3), fg.rgba())
+        if getattr(self, "static_key", None) != skey:
+            base = QPixmap(*size)
+            base.setDevicePixelRatio(dpr)
+            base.fill(Qt.transparent)
+            q = QPainter(base)
+            q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+            self._lines(q, body.width(), body.height(), fg, "static")
+            q.end()
+            self.static_key, self.static_pix = skey, base
+        pix = self.static_pix.copy()
         pix.setDevicePixelRatio(dpr)
-        pix.fill(Qt.transparent)
         q = QPainter(pix)
         q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
-        self._lines(q, body.width(), body.height(), fg)
+        self._lines(q, body.width(), body.height(), fg, "live")
         q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
         mask = QLinearGradient(0, 0, 0, body.height())
         h = max(1.0, body.height())
@@ -481,13 +615,15 @@ class LyricsWidget(DesktopWidget):
         p.drawText(QRectF(x, cover.top() + 16, w, 16), Qt.AlignLeft | Qt.AlignVCenter,
                    QFontMetricsF(a).elidedText(artist or "", Qt.ElideRight, w))
 
-    def _lines(self, q, width, height, fg):
-        """Строки: текущая — крупно и заливается по мере пения; соседи меньше и бледнее, растут, подъезжая."""
+    def _lines(self, q, width, height, fg, part):
+        """Строки: текущая — крупно и заливается по мере пения; соседи меньше и бледнее, растут, подъезжая.
+        part: "static" — все, кроме текущей и «точек»; "live" — только текущая и «точки»."""
         lines = self.lines()
         slots = self.line_layout()
         anchor = height * 0.36
         shift = anchor - self.offset  # +shift: из координат текста в координаты картинки
-        if self.index < 0 or (0 <= self.index < len(lines) and lines[self.index].strip() in ("", "♪")):
+        if part == "live" and (self.index < 0 or (0 <= self.index < len(lines)
+                                                   and lines[self.index].strip() in ("", "♪"))):
             y = (DOTS_H / 2 if self.index < 0 else self.anchor_of(self.index)) + shift
             self._dots(q, QPointF(14, y), fg)
         fill = self.karaoke()
@@ -497,6 +633,8 @@ class LyricsWidget(DesktopWidget):
         font = QFont("Segoe UI Semibold")
         font.setPixelSize(BIG)
         for i, text in enumerate(lines):
+            if (i == self.index) != (part == "live"):
+                continue
             top, h = slots[i]
             y = top + shift
             if y + h < -10 or y > height + 10:
@@ -543,7 +681,8 @@ class LyricsWidget(DesktopWidget):
 
     @staticmethod
     def _karaoke(q, text, font, rect, fill, bright, dim):
-        """Текст с переносом (QTextLayout), каждая строчка — градиентом: до точки пения ярко, дальше бледно."""
+        """Текст с переносом (QTextLayout), каждая строчка — градиентом: до точки пения ярко, дальше бледно.
+        fill — докуда спето, в символах текста (дробное — внутри слова)."""
         key = (text, round(rect.width(), 1), font.pixelSize())
         hit = _LAYOUTS.get(key)
         if hit is None:  # раскладка строки не меняется, пока её поют, — считаем один раз, а не каждый кадр
@@ -567,14 +706,19 @@ class LyricsWidget(DesktopWidget):
             hit = _LAYOUTS[key] = (lay, rows, y)  # lay держим: строки живут, пока жива раскладка
         lay, rows, y = hit
         top = rect.top() + (rect.height() - y) / 2
-        total = sum(l.naturalTextWidth() for l in rows) or 1
-        left = fill * total  # сколько «пройдено» по всей строке, px
         for line in rows:
             w = line.naturalTextWidth()
-            edge = max(0.0, min(w, left))  # точка пения в этой строчке
-            left -= w
+            a, n = line.textStart(), line.textLength()
+            if fill >= a + n:
+                edge = w
+            elif fill <= a:
+                edge = 0.0
+            else:  # точка пения внутри строчки: между краями соседних букв
+                i = int(fill)
+                x0, x1 = _x(line, i), _x(line, min(a + n, i + 1))
+                edge = max(0.0, min(w, x0 + (x1 - x0) * (fill - i)))
             g = QLinearGradient(rect.left(), 0, rect.left() + max(w, 1), 0)
-            soft = 14 / max(w, 1)  # мягкая кромка ~14 px
+            soft = 8 / max(w, 1)  # мягкая кромка ~8 px: заливается слово, а не размытое пятно
             k = edge / max(w, 1)
             g.setColorAt(0, bright)
             g.setColorAt(max(0.0, k - soft), bright)

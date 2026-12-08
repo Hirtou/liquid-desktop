@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
 
 from core import DesktopWidget, config
+from widgets import kit
 
 LIMIT = 12  # больше дел — виджет станет слишком высоким
 
@@ -49,16 +50,12 @@ class TodoWidget(DesktopWidget):
         self.cfg.setdefault("items", [{"text": tr("Попить воды"), "done": False},
                                       {"text": tr("Сделать зарядку"), "done": True}])
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 12, 18, 14)
+        lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(6)
-        head = QHBoxLayout()
         title = QLabel(tr("Дела"))
+        title.setFixedHeight(22)
         title.setStyleSheet("font-size: 16px; font-weight: 600;")
-        head.addWidget(title)
-        head.addStretch()
-        self.count = QLabel(objectName="dim")
-        head.addWidget(self.count)
-        lay.addLayout(head)
+        lay.addWidget(title)  # счётчик — плашкой справа, как у остальных виджетов (set_head_chip)
         self.list = QVBoxLayout()
         self.list.setSpacing(4)
         lay.addLayout(self.list)
@@ -87,7 +84,8 @@ class TodoWidget(DesktopWidget):
         for i, item in enumerate(self.cfg["items"]):
             self.list.addWidget(Item(item["text"], item["done"], lambda on, i=i: self.toggle_item(i, on)))
         done = sum(it["done"] for it in self.cfg["items"])
-        self.count.setText(tr("{} из {}").format(done, len(self.cfg['items'])))
+        total = len(self.cfg["items"])
+        self.set_head_chip(tr("{} из {}").format(done, total), kit.GREEN if total and done == total else kit.ACCENT)
         self.input.setEnabled(len(self.cfg["items"]) < LIMIT)
         self.adjustSize()
 

@@ -1,4 +1,4 @@
-//! Liquid Desktop — расчёт стекла на Rust (подключается из glass.py, numpy-версия остаётся запасной).
+﻿//! Liquid Desktop — расчёт стекла на Rust (подключается из glass.py, numpy-версия остаётся запасной).
 //!
 //! Повторяет glass.py один в один (те же формулы, тот же порядок действий в f32):
 //!   blur_lum — размытие уменьшенного снимка (три box-размытия ≈ гаусс, края — копия крайнего ряда) + яркость;
@@ -64,7 +64,8 @@ fn blur_lum<'py>(py: Python<'py>, src: PyReadonlyArray3<'py, u8>, r: usize) -> P
         let mut x: Vec<f32> = input.iter().map(|&v| v as f32 / 255.0).collect();
         let mut tmp = vec![0.0f32; x.len()];
         let mut c = Vec::new();
-        for _ in 0..3 {
+        // r = 0 (ползунок «Размытие» на нуле): окно в 1 пиксель ничего не меняет — шесть проходов были впустую
+        for _ in 0..(if r == 0 { 0 } else { 3 }) {
             box_axis(&x, h, w, r, 0, &mut tmp, &mut c);
             box_axis(&tmp, h, w, r, 1, &mut x, &mut c);
         }
@@ -444,6 +445,285 @@ fn scene<'py>(py: Python<'py>, w: usize, h: usize, dark: bool) -> PyResult<Bound
     Ok(arr.into_pyarray(py))
 }
 
+/// Увеличение сглаженно (билинейно, отсчёт от центров точек — как QImage::scaled со SmoothTransformation).
+/// В два прохода: сперва каждую строку вширь (строк мало — снимок уменьшен в 4 раза), потом смесь двух строк.
+fn upscale(src: &[u8], sh: usize, sw: usize, dh: usize, dw: usize) -> Vec<u8> {
+    let fx: Vec<(usize, usize, f32)> = (0..dw).map(|x| {
+        let s = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+        let i = s.floor() as usize;
+        (i * 3, (i + 1).min(sw - 1) * 3, s - i as f32)
+    }).collect();
+    let row_w = dw * 3;
+    let mut rows = vec![0.0f32; sh * row_w];
+    for y in 0..sh {
+        let s = &src[y * sw * 3..(y + 1) * sw * 3];
+        let r = &mut rows[y * row_w..(y + 1) * row_w];
+        for (x, &(a, b, t)) in fx.iter().enumerate() {
+            for c in 0..3 {
+                let va = s[a + c] as f32;
+                r[x * 3 + c] = va + (s[b + c] as f32 - va) * t;
+            }
+        }
+    }
+    let mut out = vec![0u8; dh * row_w];
+    for y in 0..dh {
+        let s = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = s.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = s - y0 as f32;
+        let (r0, r1) = (&rows[y0 * row_w..(y0 + 1) * row_w], &rows[y1 * row_w..(y1 + 1) * row_w]);
+        let o = &mut out[y * row_w..(y + 1) * row_w];
+        for i in 0..row_w {
+            o[i] = (r0[i] + (r1[i] - r0[i]) * ty + 0.5) as u8;
+        }
+    }
+    out
+}
+
+fn lin(v: f32) -> f32 {
+    v * v * (0.55 + 0.45 * v)
+}
+
+fn lum3(r: f32, g: f32, b: f32) -> f32 {
+    lin(r) * 0.2126 + lin(g) * 0.7152 + lin(b) * 0.0722
+}
+
+/// Python round(): к чётному на половинке.
+fn round_even(x: f64) -> f64 {
+    let r = x.round();
+    if (x - x.trunc()).abs() == 0.5 { 2.0 * (x / 2.0).round() } else { r }
+}
+
+/// Страховка читаемости (glass._readable): меняет альфу в rgba (изморозь плотнее), возвращает
+/// (t — насколько притемнить/высветлить цвет, запись для следующего кадра (val0, amax, k, t) или None).
+fn readable(rgba: &mut [u8], h: usize, w: usize, dark: bool, under: Option<(&[u8], usize, usize)>, pad: usize,
+            prev: Option<(f64, f64, f64, f64)>) -> (f64, Option<(f64, f64, f64, f64)>) {
+    let ys: Vec<usize> = ((h as f64 * 0.12) as usize..(h as f64 * 0.88) as usize).step_by(6).collect();
+    let xs: Vec<usize> = ((w as f64 * 0.06) as usize..(w as f64 * 0.94) as usize).step_by(6).collect();
+    if ys.is_empty() || xs.is_empty() {
+        return (0.0, None);
+    }
+    let n = ys.len() * xs.len();
+    let mut c = Vec::with_capacity(n);
+    let mut a = Vec::with_capacity(n);
+    for &y in &ys {
+        for &x in &xs {
+            let o = (y * w + x) * 4;
+            c.push([rgba[o] as f32 / 255.0, rgba[o + 1] as f32 / 255.0, rgba[o + 2] as f32 / 255.0]);
+            a.push(rgba[o + 3] as f32 / 255.0);
+        }
+    }
+    let amax = a.iter().cloned().fold(0.0f32, f32::max) as f64;
+    if amax < 0.02 {
+        return (0.0, None);
+    }
+    let lb: Vec<f32> = match under {
+        Some((u, uh, uw)) if amax < 0.98 => {
+            let mut v = Vec::with_capacity(n);
+            for &y in &ys {
+                let uy = (((y + pad) * uh) / (h + 2 * pad)).min(uh - 1);
+                for &x in &xs {
+                    let ux = (((x + pad) * uw) / (w + 2 * pad)).min(uw - 1);
+                    let o = (uy * uw + ux) * 3;
+                    v.push(lum3(u[o] as f32 / 255.0, u[o + 1] as f32 / 255.0, u[o + 2] as f32 / 255.0));
+                }
+            }
+            v
+        }
+        _ => c.iter().map(|p| lum3(p[0], p[1], p[2])).collect(),
+    };
+    let lc: Vec<f32> = c.iter().map(|p| lum3(p[0], p[1], p[2])).collect();
+    let fg: f64 = if dark { 0.92 } else { 0.0123 };
+    let contrast = 3.5f64;
+    let limit = if dark { (fg + 0.05) / contrast - 0.05 } else { contrast * (fg + 0.05) - 0.05 };
+    let q = if dark { 90.0 } else { 10.0 };
+    let target = if dark { 0.05f32 } else { 0.97f32 };
+    let kth = (round_even(q / 100.0 * (n - 1) as f64) as usize).min(n - 1);
+    let mut buf = vec![0.0f32; n];
+    let mut value = |k_alpha: f64, t: f64| -> f64 {
+        let tf = t as f32;
+        for i in 0..n {
+            let aa = (a[i] * k_alpha as f32).min(1.0);
+            let l = if t == 0.0 {
+                lc[i]
+            } else {
+                let p = c[i];
+                lum3(p[0] + (target - p[0]) * tf, p[1] + (target - p[1]) * tf, p[2] + (target - p[2]) * tf)
+            };
+            buf[i] = l * aa + lb[i] * (1.0 - aa);
+        }
+        let (_, v, _) = buf.select_nth_unstable_by(kth, |x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        *v as f64
+    };
+    let is_bad = |v: f64| if dark { v > limit } else { v < limit };
+    let val0 = value(1.0, 0.0);
+    if !is_bad(val0) {
+        return (0.0, None);
+    }
+    let apply = |rgba: &mut [u8], k: f64| {
+        if k > 1.0 {
+            let lut: Vec<u8> = (0..256).map(|v| (v as f32 * k as f32).clamp(0.0, 255.0) as u8).collect();
+            for px in rgba.chunks_exact_mut(4) {
+                px[3] = lut[px[3] as usize];
+            }
+        }
+    };
+    if let Some((pv, pa, pk, pt)) = prev {
+        if (pv - val0).abs() < 0.015 && (pa - amax).abs() < 0.02 && !is_bad(value(pk, pt)) {
+            apply(rgba, pk);  // фон почти тот же — прошлая поправка ещё годится
+            return (pt, Some((pv, pa, pk, pt)));
+        }
+    }
+    let mut k_alpha = 1.0;
+    if amax < 0.98 {
+        let (mut lo, mut hi) = (1.0, 1.0 / amax);
+        if is_bad(value(hi, 0.0)) {
+            k_alpha = hi;
+        } else {
+            for _ in 0..5 {
+                let mid = (lo + hi) / 2.0;
+                if is_bad(value(mid, 0.0)) { lo = mid } else { hi = mid }
+            }
+            k_alpha = hi;
+        }
+    }
+    let mut t = 0.0;
+    if is_bad(value(k_alpha, 0.0)) {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..5 {
+            let mid = (lo + hi) / 2.0;
+            if is_bad(value(k_alpha, mid)) { lo = mid } else { hi = mid }
+        }
+        t = hi;
+    }
+    apply(rgba, k_alpha);
+    (t, Some((val0, amax, k_alpha, t)))
+}
+
+/// Весь кадр стекла после размытия, одним вызовом и без GIL (0.4.0): цвет акрила (tone) -> увеличение ->
+/// середина, преломление у края, свет, оттенок, прозрачность (finish) -> страховка читаемости.
+/// -> (rgba h×w×4, t — притемнить/высветлить цвет (это делает Qt в готовой картинке), запись для следующего кадра).
+#[pyfunction]
+#[pyo3(signature = (blurred, dark, k, vivid, wb, hb, w, h, pad, band, tap_r, tap_g, tap_b, light, alpha, fill=None,
+                    tint_m=-1, tint_add=None, under=None, prev=None))]
+#[allow(clippy::too_many_arguments)]
+fn frame<'py>(
+    py: Python<'py>,
+    blurred: PyReadonlyArray3<'py, f32>,
+    dark: bool,
+    k: f64,
+    vivid: f64,
+    wb: usize,
+    hb: usize,
+    w: usize,
+    h: usize,
+    pad: usize,
+    band: PyReadonlyArray1<'py, i64>,
+    tap_r: PyReadonlyArray1<'py, i32>,
+    tap_g: PyReadonlyArray1<'py, i32>,
+    tap_b: PyReadonlyArray1<'py, i32>,
+    light: PyReadonlyArray1<'py, i16>,
+    alpha: PyReadonlyArray1<'py, u8>,
+    fill: Option<f64>,
+    tint_m: i32,
+    tint_add: Option<PyReadonlyArray1<'py, i16>>,
+    under: Option<PyReadonlyArray3<'py, u8>>,
+    prev: Option<(f64, f64, f64, f64)>,
+) -> PyResult<(Bound<'py, PyArray3<u8>>, f64, Option<(f64, f64, f64, f64)>)> {
+    let bl = blurred.as_array();
+    let (hs, ws, ch) = bl.dim();
+    if ch != 3 || hs == 0 || ws == 0 || hb < h + pad || wb < w + pad {
+        return Err(PyValueError::new_err("размеры кадра не сходятся"));
+    }
+    let blv: Vec<f32> = bl.iter().copied().collect();
+    let n = w * h;
+    let band = band.as_slice()?.to_vec();
+    let taps = [tap_r.as_slice()?.to_vec(), tap_g.as_slice()?.to_vec(), tap_b.as_slice()?.to_vec()];
+    let light = light.as_slice()?.to_vec();
+    let alpha = alpha.as_slice()?.to_vec();
+    if light.len() != n || alpha.len() != n || taps.iter().any(|t| t.len() != band.len()) {
+        return Err(PyValueError::new_err("размеры геометрии не совпадают с карточкой"));
+    }
+    let add: Option<Vec<i16>> = match tint_add {
+        Some(a) => Some(a.as_slice()?.to_vec()),
+        None => None,
+    };
+    if let Some(a) = &add {
+        if a.len() != 3 && a.len() != n * 3 {
+            return Err(PyValueError::new_err("оттенок: нужно 3 числа или по пикселю"));
+        }
+    }
+    let lim = (hb * wb) as i64;
+    if band.iter().any(|&b| b < 0 || b as usize >= n) || taps.iter().flatten().any(|&t| t < 0 || t as i64 >= lim) {
+        return Err(PyValueError::new_err("индексы полосы вне картинки"));
+    }
+    let und: Option<(Vec<u8>, usize, usize)> = match under {
+        Some(u) => {
+            let ua = u.as_array();
+            let (uh, uw, uc) = ua.dim();
+            if uc != 3 || uh == 0 || uw == 0 { None } else { Some((ua.iter().copied().collect(), uh, uw)) }
+        }
+        None => None,
+    };
+    let (out, t, memo) = py.allow_threads(move || {
+        // tone — как одноимённая функция выше
+        let (sat, mul) = if dark { ((0.5 + 0.6 * vivid) as f32, (0.8 + 0.15 * vivid) as f32) } else { ((1.15 + 0.35 * vivid) as f32, 1.0f32) };
+        let base: [f32; 3] = if dark { [0.12, 0.12, 0.14] } else { [0.93, 0.93, 0.95] };
+        let kf = k as f32;
+        let keep = (1.0 - k) as f32;
+        let mut toned = vec![0u8; blv.len()];
+        for (px, o) in blv.chunks_exact(3).zip(toned.chunks_exact_mut(3)) {
+            let gray = (px[0] + px[1] + px[2]) / 3.0;
+            for i in 0..3 {
+                let mut v = gray + (px[i] - gray) * sat;
+                if dark { v *= mul; }
+                v = v * keep + base[i] * kf;
+                o[i] = (v * 255.0).clamp(0.0, 255.0) as u8;
+            }
+        }
+        let bigv = upscale(&toned, hs, ws, hb, wb);
+        // finish — как одноимённая функция выше
+        let mut rgb = vec![0i16; n * 3];
+        for y in 0..h {
+            let row = ((y + pad) * wb + pad) * 3;
+            for x in 0..w {
+                let s = row + x * 3;
+                let d = (y * w + x) * 3;
+                rgb[d] = bigv[s] as i16;
+                rgb[d + 1] = bigv[s + 1] as i16;
+                rgb[d + 2] = bigv[s + 2] as i16;
+            }
+        }
+        for (j, &b) in band.iter().enumerate() {
+            let d = b as usize * 3;
+            for c in 0..3 {
+                rgb[d + c] = bigv[taps[c][j] as usize * 3 + c] as i16;
+            }
+        }
+        let mut out = vec![0u8; n * 4];
+        let fillf = fill.map(|f| f as f32);
+        for i in 0..n {
+            for c in 0..3 {
+                let mut v = rgb[i * 3 + c].wrapping_add(light[i]);
+                if tint_m >= 0 {
+                    v = v.wrapping_mul(tint_m as i16) >> 6;
+                    if let Some(a) = &add {
+                        v = v.wrapping_add(if a.len() == 3 { a[c] } else { a[i * 3 + c] });
+                    }
+                }
+                out[i * 4 + c] = v.clamp(0, 255) as u8;
+            }
+            out[i * 4 + 3] = match fillf { None => alpha[i], Some(f) => (alpha[i] as f32 * f / 100.0) as u8 };
+        }
+        // страховка читаемости: фон под стеклом — сам снимок до размытия (если дали), иначе стекло
+        let under_ref = und.as_ref().map(|(v, uh, uw)| (v.as_slice(), *uh, *uw));
+        let (t, memo) = readable(&mut out, h, w, dark, under_ref, pad, prev);
+        (out, t, memo)
+    });
+    let arr = Array3::from_shape_vec((h, w, 4), out).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((arr.into_pyarray(py), t, memo))
+}
+
 
 #[pymodule]
 fn liquid_glass(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -452,6 +732,7 @@ fn liquid_glass(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tone, m)?)?;
     m.add_function(wrap_pyfunction!(finish, m)?)?;
     m.add_function(wrap_pyfunction!(glow, m)?)?;
+    m.add_function(wrap_pyfunction!(frame, m)?)?;
     m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

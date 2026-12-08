@@ -47,7 +47,7 @@ _rust = _load_rust()
 # id: название, подпись, оттенок стекла, размытие, замутнение, кромка (цвет, яркость 0..1, толщина),
 #     свечение вокруг карточки, акцент, второй акцент (светлее, для градиентов колец), тёмное стекло
 SKINS = {
-    "liquid": dict(name="Liquid", sub=tr("как сейчас"), tint=None, blur=None, haze=None, rim=None, glow=None,
+    "liquid": dict(name="Liquid", sub=tr("прозрачное, чёткое"), tint=None, blur=None, haze=None, rim=None, glow=None,
                    accent="#2f6bff", accent2="#36c6ff", dark=None),
     "night": dict(name=tr("Ночь"), sub=tr("плотное, холодное"), tint=("#0b1020", 0.55), blur=6, haze=30,
                   rim=("#9ab8ff", 0.55, 1.0), glow=None, accent="#5fa8ff", accent2="#9fd0ff", dark=True),
@@ -64,13 +64,26 @@ SKINS = {
                    rim=("#bff5c8", 0.6, 1.0), glow=None, accent="#3fcf7f", accent2="#9df0b8", dark=None),
     "minimal": dict(name=tr("Минимал"), sub=tr("без размытия, плоское"), tint=("#1c1c20", 0.86), blur=0, haze=0,
                     rim=("#ffffff", 0.18, 1.0), glow=None, accent="#8c8c96", accent2="#c4c4cc", dark=True),
+    # как папки на рабочем столе телефона (ColorOS 17, замеры с OnePlus 15 07.12.2026): сильно размыто, цвета обоев
+    # сочные (тёплый свет просвечивает пятнами), без затемнения, сверху светлая вуаль ~12–14% белого;
+    # кромка со светом сверху: у верха ~39% белого, к середине тает, низ почти не виден (окантовка папок лаунчера).
+    # Первая версия («Акрил»: тёмная #18181c 0.30, радиус 3) от Liquid почти не отличалась — «есть вообще разница?»;
+    # с радиусом 8 и тёмной заливкой была ровная серая плашка. Ключ "acrylic" оставлен — он в настройках у тех, кто выбрал
+    "acrylic": dict(name=tr("Иней"), sub=tr("матовое, светлое"), tint=("#ffffff", 0.14), blur=5, haze=-50,
+                    rim=("top", "#ffffff", 1.0, 1.0), glow=None, accent="#3d7cff", accent2="#6fb4ff", dark=True,
+                    floor=(5, -50), light_tint=("#ffffff", 0.6)),
+    # новогодняя (07.12.2026): тёмно-зелёное стекло, кромка золото → красный, акценты красный с золотом.
+    # lights — гирлянда по краю карточки: огоньки четырёх цветов, чётные и нечётные перемигиваются (paint_lights)
+    "xmas": dict(name=tr("Ёлка"), sub=tr("гирлянда по краю"), tint=("#0b3d22", 0.55), blur=4, haze=-10,
+                 rim=("grad", "#ffd36b", "#d8323f", 0.85, 1.2), glow=None, accent="#e8384f", accent2="#ffc94d",
+                 dark=True, lights=True),
     "auto": dict(name=tr("Авто"), sub=tr("цвет из обоев"), tint=("auto", 0.40), blur=3, haze=0,
                  rim=("auto", 0.8, 1.0), glow=None, accent="auto", accent2="auto", dark=None),
     # своя тема: цвета берутся из config["app"]["custom_skin"] (см. CUSTOM_DEFAULT, set_custom)
     "custom": dict(name=tr("Кастомная"), sub=tr("свои цвета и свечение"), tint=("custom",), blur=None, haze=None,
                    rim=("custom",), glow=None, accent="custom", accent2="custom", dark=True),
 }
-ORDER = ["liquid", "night", "neon", "sunset", "sakura", "forest", "minimal", "auto", "custom"]
+ORDER = ["liquid", "acrylic", "xmas", "night", "neon", "sunset", "sakura", "forest", "minimal", "auto", "custom"]
 
 # Своя тема. Цвет — "#RRGGBBAA" (как в CSS). Градиент: вид (linear/radial), угол (как в CSS: 0 — снизу вверх,
 # 90 — слева направо) и точки [цвет, место 0..100].
@@ -304,7 +317,11 @@ def apply(skin_id, custom=None, glow_size=50):
 
 
 def theme(cfg_theme):
-    """Светлое/тёмное стекло с учётом темы: тёмные темы всегда тёмные, остальные — как выбрано у виджета."""
+    """Светлое/тёмное стекло с учётом темы: на «Авто» тёмные темы — тёмные, остальные — по обоям; если явно
+    выбрано «Светлое» или «Тёмное» — оно и главнее темы. Раньше тёмная тема перебивала любой выбор, и
+    переключатель «Тема» в «Стекле виджетов» ничего не менял («светлая и тёмная не меняется», 08.12.2026)."""
+    if cfg_theme in ("light", "dark"):
+        return cfg_theme
     return "dark" if current()["dark"] else cfg_theme
 
 
@@ -323,16 +340,24 @@ def glass_params(blur, haze):
         blur = max(0, min(10, s["blur"] + blur - BLUR_DEFAULT))
     if s["haze"] is not None:
         haze = max(HAZE_MIN, min(100, s["haze"] + haze - HAZE_DEFAULT))
+    if s.get("floor"):
+        # «Акрил» без размытия — уже не телефон: ползунки прибавляют, но ниже своего порога не опускают
+        # (у кого «Размытие» на 0 для прозрачного Liquid, «Акрил» всё равно матовый)
+        blur, haze = max(blur, s["floor"][0]), max(haze, s["floor"][1])
     return blur, haze
 
 
 _grad_cache = {}
 
 
-def tint_params(w, h):
+def tint_params(w, h, dark=True):
     """Оттенок темы для стекла w×h: (m, add) — rgb·m >> 6 + add; (-1, None) — без оттенка.
-    add — int16: 3 числа или по пикселю (h*w*3, градиент «Заката»). Его же берёт Rust-модуль стекла."""
+    add — int16: 3 числа или по пикселю (h*w*3, градиент «Заката»). Его же берёт Rust-модуль стекла.
+    light_tint — свой оттенок светлого стекла: у «Инея» белый 0.14 над тёмным участком обоев пропускал синеву,
+    и «Таймер» с «Делами» были не белые, а часы над снегом — белые («Дела и таймер не белые», 08.12.2026)."""
     t = current()["tint"]
+    if not dark and current().get("light_tint"):
+        t = current()["light_tint"]
     if not t:
         return -1, None
     if t[0] == "custom":
@@ -377,9 +402,9 @@ def tint_params(w, h):
     return int(round((1 - k) * 64)), add
 
 
-def tint_rgb(rgb, w, h):
+def tint_rgb(rgb, w, h, dark=True):
     """Подмешать оттенок темы в стекло: rgb — (h*w, 3) int16 до прозрачности (из glass.render). На месте."""
-    m, add = tint_params(w, h)
+    m, add = tint_params(w, h, dark)
     if m < 0:
         return
     # rgb·(1−k) + цвет·k целыми числами на месте: без временных массивов float64 (было +35% к стеклу).
@@ -396,6 +421,8 @@ def _rim_spec(skin):
         return None
     if r[0] == "grad":
         return QColor(r[1]), QColor(r[2]), r[3], r[4]
+    if r[0] == "top":
+        return QColor(r[1]), QColor(r[1]), r[2], r[3]
     c = QColor(ACCENT).lighter(130) if r[0] == "auto" else QColor(r[0])
     return c, c, r[1], r[2]
 
@@ -410,6 +437,15 @@ def rim_pen(rect, dark):
     if _current == "custom":
         return qt_gradient(_custom["rim"], rect, 0.75 if dark else 1.0), (1.4 if _custom["glow"] else 1.1)
     spec = _rim_spec(current())
+    if current()["rim"] and current()["rim"][0] == "top":
+        # свет сверху, как на телефоне: яркий верх, к середине тает, низ и бока почти не видны
+        c, _, strength, width = spec
+        g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        for at, alpha in ((0, 100), (0.12, 46), (0.5, 16), (1, 8)):
+            col = QColor(c)
+            col.setAlpha(min(255, int(alpha * strength)))
+            g.setColorAt(at, col)
+        return g, width
     top, bottom, strength, width = spec if spec else (QColor(255, 255, 255), QColor(255, 255, 255), 1.0, 1.0)
     a = (0.55 if dark else 1.0) * (1.6 if spec else 1.0) * strength
     g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
@@ -732,8 +768,52 @@ def preview(skin_id):
         rim = (QColor(255, 255, 255), QColor(255, 255, 255))
     elif r[0] == "grad":
         rim = (QColor(r[1]), QColor(r[2]))
+    elif r[0] == "top":  # свет сверху: снизу кромки почти нет (карточка темы берёт прозрачность отсюда)
+        rim = (QColor(r[1]), QColor(255, 255, 255, 12))
     else:
         rim = (QColor(r[0]), QColor(r[0]))
     acc = QColor(s["accent"]) if s["accent"] != "auto" else QColor("#2f6bff")
     acc2 = QColor(s["accent2"]) if s["accent2"] != "auto" else QColor("#36c6ff")
     return tint, k, rim, glow_colors(s), acc, acc2, bool(s["dark"])
+
+
+LIGHTS = ("#ff3b4e", "#ffc94d", "#3fdc7a", "#4aa8ff")  # цвета гирлянды по кругу: красный, золотой, зелёный, синий
+LIGHTS_STEP = 0.7  # раз в столько секунд огоньки перемигиваются
+
+
+def has_lights():
+    return bool(current().get("lights"))
+
+
+def paint_lights(p, rect, radius, phase, spacing=30.0, size=1.0):
+    """Гирлянда по краю скруглённой карточки rect: огонёк каждые spacing точек, phase (0/1) — какие горят ярко
+    (чётные или нечётные; погасшие — тусклые, как настоящая лампочка между вспышками). Ореол заходит за край
+    на ~10·size точек."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QPainterPath, QRadialGradient
+    path = QPainterPath()
+    path.addRoundedRect(rect, radius, radius)
+    n = max(8, int(path.length() / spacing) // 2 * 2)  # чётное — чтобы по кругу чередование не сбивалось
+    p.save()
+    p.setPen(Qt.NoPen)
+    for i in range(n):
+        at = path.pointAtPercent((i + 0.5) / n)
+        col = QColor(LIGHTS[i % len(LIGHTS)])
+        on = (i + phase) % 2 == 0
+        halo = QRadialGradient(at, 10 * size)
+        c = QColor(col)
+        c.setAlpha(150 if on else 30)
+        halo.setColorAt(0, c)
+        c = QColor(col)
+        c.setAlpha(0)
+        halo.setColorAt(1, c)
+        p.setBrush(halo)
+        p.drawEllipse(at, 10 * size, 10 * size)
+        core = QColor(col).lighter(150) if on else QColor(col).darker(170)
+        core.setAlpha(255 if on else 170)
+        p.setBrush(core)
+        p.drawEllipse(at, 3.2 * size, 3.2 * size)
+        if on:  # белая точка-блик в середине горящей лампочки
+            p.setBrush(QColor(255, 255, 255, 200))
+            p.drawEllipse(at, 1.2 * size, 1.2 * size)
+    p.restore()

@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QInputDialog, QLabel, Q
                                QWidget)
 
 import icons
-from core import ROOT, DesktopWidget, activity, config, open_uri
+from core import ROOT, DesktopWidget, activity, chip_width, config, open_uri
+from widgets import kit
 
 # код погоды WMO -> описание (значки рисуются сами — icons.weather_kind)
 CODES = {
@@ -560,8 +561,10 @@ class WeatherWidget(DesktopWidget):
     def __init__(self, **kw):
         super().__init__(**kw)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 12, 18, 14)
+        lay.setContentsMargins(18, 14, 18, 14)
+        self.set_head_chip(tr("загрузка"), kit.GRAY)  # плашка в шапке, как у остальных виджетов
         self.city = QLabel()
+        self.city.setFixedHeight(22)
         self.city.setStyleSheet("font-size: 16px; font-weight: 600;")
         lay.addWidget(self.city)
         now = QHBoxLayout()
@@ -710,7 +713,7 @@ class WeatherWidget(DesktopWidget):
         f = QFont(self.city.font())
         f.setPixelSize(16)
         f.setWeight(QFont.DemiBold)
-        width = max(40, self.card().width() - 36)
+        width = max(40, self.card().width() - 36 - chip_width(self.head_chip[0]) - 6)
         self.city.setToolTip(text)
         self.city.setText(QFontMetricsF(f).elidedText(text, Qt.ElideRight, width))
 
@@ -732,6 +735,7 @@ class WeatherWidget(DesktopWidget):
     def show_data(self, data):
         if "error" in data:
             self.info.setText(data["error"])
+            self.set_head_chip(tr("нет сети"), kit.RED)
             # сеть не ответила (часто сразу после запуска Windows) — не ждать 15 минут до следующего раза
             if not getattr(self, "retry_soon", False):
                 self.retry_soon = True
@@ -746,6 +750,7 @@ class WeatherWidget(DesktopWidget):
             save_now(data, now)
         except (KeyError, TypeError, ValueError, IndexError):
             pass
+        self.set_head_chip(tr("сейчас"), kit.GREEN)
         self.set_city(data["name"])
         self.icon.setPixmap(icons.pixmap(icons.weather_kind(now["code"], now["is_day"]), 52))
         self.temp.setText(f"{now['temp']:+.0f}°")

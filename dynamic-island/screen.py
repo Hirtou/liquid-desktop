@@ -242,14 +242,16 @@ def _print_small(hw, rect, x, y, w, h, sw, sh):
             return None
         buf = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (wh, ww, 4))
         part = np.ascontiguousarray(buf[y0:y1, x0:x1])
-        # кусок острова за краем окна — краевыми пикселями (окно уже экрана, остров шире окна)
+        # где окно на самом деле под островом (в пикселях снимка острова): остальное потом — обоями
+        cov = (x0 - (x - l), y0 - (y - t), x1 - (x - l), y1 - (y - t))
+        # кусок острова за краем окна — пока краевыми пикселями (под маской их заменят обои)
         pads = ((y0 - (y - t), (y + h - t) - y1), (x0 - (x - l), (x + w - l) - x1), (0, 0))
         if any(a or z for a, z in pads):
             part = np.pad(part, pads, mode="edge")
         img = QImage(part.data, part.shape[1], part.shape[0], part.shape[1] * 4, QImage.Format_RGB32)
         img = img.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
         out = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
-        return out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
+        return out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy(), cov
     finally:
         gdi32.SelectObject(mdc, old)
         gdi32.DeleteObject(bmp)
@@ -257,18 +259,82 @@ def _print_small(hw, rect, x, y, w, h, sw, sh):
         user32.ReleaseDC(None, sdc)
 
 
+_DESK = {"at": 0.0, "arr": None, "org": (0, 0)}
+
+
+def _desk_small(x, y, w, h, sw, sh):
+    """Кусок окна рабочего стола (Progman: живые обои и ярлыки, нас в нём нет) -> sw×sh RGB или None.
+    Снимок всего окна дорогой (~27 мс): один кадр на 0.15 с, капсула, капли и погода режутся из него
+    (по снимку на кусок остров ел 83% ядра)."""
+    import time
+    now = time.monotonic()
+    if _DESK["arr"] is None or now - _DESK["at"] > 0.15:
+        prog = user32.FindWindowW("Progman", None)
+        if not prog:
+            return None
+        r = wt.RECT()
+        user32.GetWindowRect(prog, ctypes.byref(r))
+        ww, wh = r.right - r.left, r.bottom - r.top
+        if ww <= 0 or wh <= 0:
+            return None
+        sdc = user32.GetDC(None)
+        mdc = gdi32.CreateCompatibleDC(sdc)
+        bmi = _BMI(ctypes.sizeof(_BMI), ww, -wh, 1, 32, 0, 0, 0, 0, 0, 0)
+        bits = ctypes.c_void_p()
+        bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        old = gdi32.SelectObject(mdc, bmp)
+        try:
+            ok = user32.PrintWindow(prog, mdc, 2)
+            arr = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (wh, ww, 4)).copy() if ok else None
+        finally:
+            gdi32.SelectObject(mdc, old)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mdc)
+            user32.ReleaseDC(None, sdc)
+        _DESK.update(at=time.monotonic(), arr=arr, org=(r.left, r.top))
+    arr, (ox, oy) = _DESK["arr"], _DESK["org"]
+    if arr is None:
+        return None
+    H, W = arr.shape[:2]
+    x0, y0, x1, y1 = max(0, x - ox), max(0, y - oy), min(W, x + w - ox), min(H, y + h - oy)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    part = np.ascontiguousarray(arr[y0:y1, x0:x1])
+    pads = ((y0 - (y - oy), (y + h - oy) - y1), (x0 - (x - ox), (x + w - ox) - x1), (0, 0))
+    if any(a or z for a, z in pads):
+        part = np.ascontiguousarray(np.pad(part, pads, mode="edge"))
+    img = QImage(part.data, part.shape[1], part.shape[0], part.shape[1] * 4, QImage.Format_RGB32)
+    img = img.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
+    out = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
+    got = out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
+    return None if int(got.max()) < 6 else got
+
+
 def under_small(x, y, w, h, sw, sh):
     """«Видно в стримах»: что под островом, не снимая экран (на экране мы видны — сняли бы себя).
     Под островом окно — оно само рисует себя в картинку (PrintWindow); рабочий стол — кадр живых обоев или обои."""
     # Не всякое окно умеет нарисовать себя: рамка приложений из Магазина («Параметры» — ApplicationFrameHost)
     # отдаёт ровную заливку, без содержимого. Такое пропускаем — следующее окно (их CoreWindow) рисует как надо
-    for hw, rect in _windows_under(x + w // 2, y + h // 2):
+    # окно ищем у нижнего края капсулы (капсула — верх окна острова, от ~4% до ~22% его высоты), а не под
+    # серединой окна острова: окно, подъехавшее к острову снизу, иначе считалось «под ним» — и его тёмный
+    # верхний край растягивался на всё стекло (капсула чернела, 05.12.2026). У нижнего края — чтобы окно,
+    # закрывшее капсулу хотя бы наполовину, уже попадало в стекло (выше его края — обои, см. маску ниже)
+    for hw, rect in _windows_under(x + w // 2, y + max(1, h * 20 // 100)):
         try:
-            got = _print_small(hw, rect, x, y, w, h, sw, sh)
+            res = _print_small(hw, rect, x, y, w, h, sw, sh)
         except Exception:
-            got = None
+            res = None
+        got, cov = res if res is not None else (None, None)
         if got is not None and (float(got.std()) >= 1.5 or float(got.mean()) > 1.0):
-            return got  # совсем чёрное и ровное — окно себя не нарисовало, пробуем следующее
+            if cov == (0, 0, w, h):
+                return got
+            # окно закрывает остров не целиком — за его краем обои, а не растянутый край окна
+            base = wallpaper_small(x, y, w, h, sw, sh)
+            xs = (np.arange(sw) + 0.5) * w / sw
+            ys = (np.arange(sh) + 0.5) * h / sh
+            inside = ((ys >= cov[1]) & (ys < cov[3]))[:, None] & ((xs >= cov[0]) & (xs < cov[2]))[None, :]
+            return np.where(inside[..., None], got, base)
+        # совсем чёрное и ровное — окно себя не нарисовало, пробуем следующее
     return wallpaper_small(x, y, w, h, sw, sh)
 
 
@@ -277,6 +343,10 @@ def wallpaper_small(x, y, w, h, sw, sh):
     не прячется от снимков и снять экран под собой не может (снял бы сам себя) — стекло из обоев.
     Идут живые обои (Wallpaper Engine) — кадр из их окна; нет — картинка обоев Windows."""
     live = _wpe_small(x, y, w, h, sw, sh)
+    if live is not None and int(live.max()) < 6:
+        # обои-сцена на DirectX: с DC окна Wallpaper Engine кадр чёрный (остров был чёрной капсулой, 03.12.2026).
+        # Окно рабочего стола целиком (PrintWindow) рисует и её — кадр оттуда, не чаще 10 раз в секунду
+        live = _desk_small(x, y, w, h, sw, sh)
     if live is not None:
         return live
     buf = ctypes.create_unicode_buffer(520)
@@ -398,6 +468,26 @@ def window_rect(hwnd):
 SHELL = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 
 
+# «Видно в стримах» — «Только пока открыт OBS»: программы для стримов и записи экрана
+STREAM_APPS = {"obs64.exe", "obs32.exe", "obs.exe", "streamlabs obs.exe", "streamlabs desktop.exe",
+               "xsplit.core.exe", "twitchstudio.exe", "vmix.exe", "vmix64.exe"}
+_STREAM = {"at": -1e9, "on": False}
+
+
+def streaming_app_running(max_age=3.0):
+    """Запущен OBS (Streamlabs, XSplit, Twitch Studio, vMix)? Список процессов — не чаще раза в max_age секунд."""
+    import time
+    now = time.monotonic()
+    if now - _STREAM["at"] > max_age:
+        _STREAM["at"] = now
+        try:
+            import psutil
+            _STREAM["on"] = any((p.info["name"] or "").lower() in STREAM_APPS for p in psutil.process_iter(["name"]))
+        except Exception:
+            pass
+    return _STREAM["on"]
+
+
 def fullscreen_monitor():
     """Монитор (физ. пиксели), который целиком занимает окно впереди (игра, видео), или None."""
     hwnd = user32.GetForegroundWindow()
@@ -406,6 +496,11 @@ def fullscreen_monitor():
     buf = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, buf, 256)
     if buf.value in SHELL:
+        return None
+    if user32.IsZoomed(hwnd) and user32.GetWindowLongW(hwnd, -16) & 0x00C00000:
+        # развёрнутое окно с заголовком — не игра: при панели задач в автоскрытии оно ровно во весь монитор,
+        # и остров прятался в каждом развёрнутом браузере. Без заголовка — полный экран: Edge и Chrome
+        # по F11 и видео на весь экран не снимают «развёрнуто», а только убирают рамку
         return None
     win, monitor = window_rect(hwnd)
     return monitor if win == monitor else None

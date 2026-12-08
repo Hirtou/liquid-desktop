@@ -8,6 +8,12 @@
  "Авто — как у виджетов. Язык меняется перезапуском острова (пара секунд).": "Auto — igual que los widgets. El idioma cambia reiniciando la isla (un par de segundos).",
  "Авто — по тому, что под островом: над светлым — светлое стекло и тёмный текст.": "Auto — según lo que hay bajo la isla: sobre claro, cristal claro y texto oscuro.",
  "Акрил": "Acrílico",
+ "Иней": "Escarcha",
+ "прозрачное, чёткое": "transparente, nítido",
+ "матовое, светлое": "esmerilado, claro",
+ "Ёлка": "Árbol de Navidad",
+ "гирлянда по краю": "guirnalda en el borde",
+ "матовое, как на телефоне": "esmerilado, como en el móvil",
  "Большая задача готова!": "¡Gran tarea hecha!",
  "Брать стекло и тему из каталога виджетов и меняться вместе с ними.\nВыключи — и настраивай остров отдельно.": "Tomar el cristal y el tema del catálogo de widgets y cambiar junto con ellos.\nDesactívalo para configurar la isla por separado.",
  "Вкл — настоящий акрил: под островом размыто то, что за ним.\nВыкл — простая капсула (плотность — «Заливка»), экран не снимается — дешевле.": "Activado — acrílico real: lo que hay detrás de la isla se desenfoca.\nDesactivado — una cápsula simple (densidad en «Relleno»), no se captura la pantalla — más ligero.",
@@ -147,5 +153,6 @@
  "Пипетка: взять цвет с экрана": "Cuentagotas: tomar un color de la pantalla",
  "точки можно тащить, новая — кнопкой «+»": "arrastra los puntos, añade nuevos con «+»",
  "Добавить точку": "Añadir punto",
- "Переход": "Degradado"
+ "Переход": "Degradado",
+ "как на телефоне": "como en el móvil"
 }
