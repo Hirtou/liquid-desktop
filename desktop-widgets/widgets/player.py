@@ -319,32 +319,6 @@ def accent(img):
 WAVE_N = 28  # полосок в волне
 
 
-def spotify_vol_spotify():
-    import spotify_vol
-    return spotify_vol.spotify()
-
-
-def draw_speaker(p, c, color, level):
-    """Маленький динамик: корпус и одна-две дуги по громкости (ноль — без дуг)."""
-    p.save()
-    p.setPen(Qt.NoPen)
-    p.setBrush(color)
-    body = QPainterPath(QPointF(c.x() - 5, c.y() - 2))
-    body.lineTo(c.x() - 2.6, c.y() - 2)
-    body.lineTo(c.x() + 0.6, c.y() - 4.8)
-    body.lineTo(c.x() + 0.6, c.y() + 4.8)
-    body.lineTo(c.x() - 2.6, c.y() + 2)
-    body.lineTo(c.x() - 5, c.y() + 2)
-    body.closeSubpath()
-    p.drawPath(body)
-    p.setBrush(Qt.NoBrush)
-    for i, rad in enumerate((3.0, 5.6)):
-        if level > (0.01 if i == 0 else 0.5):
-            p.setPen(QPen(color, 1.2, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(QRectF(c.x() + 0.6 - rad, c.y() - rad, 2 * rad, 2 * rad), -50 * 16, 100 * 16)
-    p.restore()
-
-
 class PlayerWidget(DesktopWidget):
     key = "player"
     title = tr("Плеер")
@@ -366,8 +340,7 @@ class PlayerWidget(DesktopWidget):
         self.comet = skins.Morph()  # полоска перемотки: комета, а когда тянут — точка
         self.seek_to = None         # куда тянут (0..1), пока держат
         self.seek_bar = QRectF()
-        self.vol_bar = QRectF()     # ползунок громкости (между временем) и что тянут: "seek" / "vol"
-        self.grabbing = None
+        self.grabbing = None        # что тянут мышью: "seek"
         self.next_up = None         # (песня, (название, исполнители)) — «Дальше» из очереди Spotify
         self.wave = np.zeros(WAVE_N, np.float32)  # волна под музыку: уровни полосок 0..1
         self.wave_on = False        # снимаем звук (audio_capture), пока играет и виджет виден
@@ -466,38 +439,6 @@ class PlayerWidget(DesktopWidget):
                 continue
             p.drawRoundedRect(QRectF(rect.left() + i * step + (step - bw) / 2, mid - hh, bw, 2 * hh), bw / 2, bw / 2)
 
-    # ---------- громкость ----------
-
-    def volume(self):
-        """(объект громкости, шаг колеса) для того, что играет (см. spotify_vol.make)."""
-        import spotify_vol
-        return spotify_vol.make((self.state or {}).get("app"))
-
-    def set_volume(self, v):
-        vol, _step = self.volume()
-        v = max(0.0, min(1.0, v))
-        if vol is spotify_vol_spotify():
-            v = round(v, 1)  # у Spotify шаг 10%
-            vol.set(v)
-        else:
-            vol.set((self.state or {}).get("app"), v)
-        self.vol_shown, self.vol_at = v, time.monotonic()
-        self.update()
-
-    def read_volume(self):
-        if self.grabbing == "vol" or time.monotonic() - getattr(self, "vol_at", 0.0) < 1.0:
-            return getattr(self, "vol_shown", None)
-        vol, _step = self.volume()
-        v = vol.read() if vol is spotify_vol_spotify() else vol.read((self.state or {}).get("app"))
-        self.vol_shown, self.vol_at = v, time.monotonic()
-        return v
-
-    def wheelEvent(self, event):
-        steps = event.angleDelta().y() / 120
-        level = self.read_volume() if self.state and "key" in self.state else None
-        if steps and level is not None:
-            self.set_volume(level + self.volume()[1] * steps)
-
     # ---------- «Дальше» (очередь Spotify) ----------
 
     def check_next(self):
@@ -532,10 +473,6 @@ class PlayerWidget(DesktopWidget):
                     open_uri(SOUNDCLOUD_URL)
                 elif name == "like":
                     self.toggle_like()
-                elif name == "vol":  # ползунок громкости — тянем
-                    self.grabbing = "vol"
-                    self.set_volume(self.bar_frac(self.vol_bar, pos))
-                    return "grab"
                 elif name == "seek":  # полоска: комета стягивается в точку, тянем; перемотка — когда отпустят
                     self.grabbing = "seek"
                     self.seek_to = self.seek_frac(pos)
@@ -564,18 +501,12 @@ class PlayerWidget(DesktopWidget):
         return self.bar_frac(self.seek_bar, pos)
 
     def grab_move(self, pos):
-        if self.grabbing == "vol":
-            self.set_volume(self.bar_frac(self.vol_bar, pos))
-            return
         if self.seek_to is not None:
             self.seek_to = self.seek_frac(pos)
             self.update()
 
     def grab_end(self, pos):
-        was, self.grabbing = self.grabbing, None
-        if was == "vol":
-            self.set_volume(self.bar_frac(self.vol_bar, pos))
-            return
+        self.grabbing = None
         if self.seek_to is None:
             return
         frac, self.seek_to = self.seek_frac(pos), None
@@ -825,23 +756,6 @@ class PlayerWidget(DesktopWidget):
         if dur and self.seek_to is not None:  # тянут — время и точка там, куда тянут
             pos = self.seek_to * dur
         skins.paint_comet(p, bar, pos / dur if dur else 0.0, fg, self.comet.value())
-        # громкость — между временем: динамик и тонкий ползунок (у Spotify — его собственный)
-        level = self.read_volume()
-        if level is not None:
-            vy = bar.bottom() + 11
-            vbar = QRectF(x + w / 2 - 30, vy - 1.5, 66, 3)
-            self.vol_bar = vbar
-            self.buttons["vol"] = vbar.adjusted(-8, -8, 6, 8)
-            draw_speaker(p, QPointF(vbar.left() - 11, vy), dim, level)
-            p.setPen(Qt.NoPen)
-            tr_c = QColor(fg)
-            tr_c.setAlphaF(0.2)
-            p.setBrush(tr_c)
-            p.drawRoundedRect(vbar, 1.5, 1.5)
-            if level > 0:
-                p.setBrush(fg)
-                p.drawRoundedRect(QRectF(vbar.left(), vbar.top(), max(3.0, vbar.width() * level), 3), 1.5, 1.5)
-                p.drawEllipse(QPointF(vbar.left() + vbar.width() * level, vy), 3.5, 3.5)
         p.setFont(tiny)
         p.setPen(dim)
         p.drawText(QRectF(x, bar.bottom() + 4, 60, 14), Qt.AlignLeft | Qt.AlignVCenter, mmss(pos))

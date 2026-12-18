@@ -1910,10 +1910,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._grab = False
+            self._slider = False
             hit = self.click(event.position() / self.scale())  # кнопки виджета — в его обычных координатах
             if hit == "grab":  # ползунок: дальше мышь тянет его, а не виджет
-                self._grab = True
+                self._slider = True
                 return
             if hit:
                 return
@@ -1937,7 +1937,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
                 prof("сдвиг мышью", t0)
 
     def _mouse_move(self, event):
-        if getattr(self, "_grab", False):
+        if getattr(self, "_slider", False):
             self.grab_move(event.position() / self.scale())
             return
         if getattr(self, "_decide", False) and event.buttons() & Qt.LeftButton:
@@ -1987,8 +1987,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         return pos + QPoint(dx if abs(dx) <= SNAP_DIST else 0, dy if abs(dy) <= SNAP_DIST else 0)
 
     def mouseReleaseEvent(self, event):
-        if getattr(self, "_grab", False):
-            self._grab = False
+        if getattr(self, "_slider", False):
+            self._slider = False
             self.grab_end(event.position() / self.scale())
             return
         self._decide = False

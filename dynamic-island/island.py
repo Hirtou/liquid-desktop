@@ -37,7 +37,6 @@ import sense
 import skins
 from bridge import (Audio, focus_cfg, focus_left, focus_length, focus_today, settings, timer_cfg, timer_left,
                     widgets)
-from spotify_vol import AppVolume, SpotifyVolume, ensure_flag as spotify_ensure_flag
 from media import Media, YT_MUSIC_URL, accent, glyph, player_uri, toggle_glyph
 
 POOL = ThreadPoolExecutor(max_workers=1)
@@ -291,14 +290,7 @@ class Island(QWidget):
         self.audio = Audio()
         self.vol = self.audio.read()
         self.audio_checked = time.monotonic()
-        self.app_volume = AppVolume()         # громкость плеера отдельно (Spotify и т.п.)
-        self.app_vol, self.app_vol_at = None, 0.0
         self.comet = skins.Morph()            # полоска перемотки: комета <-> точка
-        self.spotify_vol = SpotifyVolume()    # а у Spotify — его собственный ползунок
-        # флаг доступности в запуск Spotify (его ползунок громкости виден только с ним) — только если включено
-        # в настройках острова («spotify_flag»): чужую программу без спроса не трогаем, по умолчанию выкл
-        if settings.get("spotify_flag", False):
-            spotify_ensure_flag()
         self.caps = screen.caps_lock()
         self.started = time.monotonic()
         self.weather_key = None
@@ -851,43 +843,12 @@ class Island(QWidget):
     def wheelEvent(self, event):
         """Колесо над островом — громкость."""
         steps = event.angleDelta().y() / 120
-        if steps and self.view == ("music", True) and self.music:  # над раскрытой музыкой — громкость плеера
-            level = self.player_volume()
-            if level is not None:
-                self.set_player_volume(level + (0.1 if self.is_spotify() else 0.04) * steps)
-                return
         if steps:
             self.audio.change(0.02 * steps)
             self.vol = self.audio.read()
             self.show_toast("volume", 1.8)
 
     # ---------- что показывать ----------
-
-    def is_spotify(self):
-        return ((self.music or {}).get("app") or "").lower() == "spotify"
-
-    def set_player_volume(self, v):
-        v = max(0.0, min(1.0, v))
-        if self.is_spotify() and self.spotify_vol.read() is not None:
-            v = round(v, 1)  # у Spotify шаг 10%: точнее он не принимает
-            self.spotify_vol.set(v)
-        else:
-            self.app_volume.set((self.music or {}).get("app"), v)
-        self.app_vol, self.app_vol_at = v, time.monotonic()
-        self.repaint_area()
-
-    def player_volume(self):
-        """Громкость плеера: у Spotify — его ползунок, у остальных (и если Spotify запущен без флага) —
-        микшер Windows, не чаще раза в секунду. None — показать нечего."""
-        if self.is_spotify():
-            v = self.spotify_vol.read()
-            if v is not None:
-                return v
-        now = time.monotonic()
-        if now - self.app_vol_at > 1.0 and self.drag != "appvol":
-            self.app_vol_at = now
-            self.app_vol = self.app_volume.read((self.music or {}).get("app"))
-        return self.app_vol
 
     def newyear_state(self):
         """("count", секунд до полуночи) в последнюю минуту года, ("party", секунд после) первые 25 с нового —
@@ -1465,9 +1426,7 @@ class Island(QWidget):
         if bar is None or bar.width() <= 0:
             return
         f = max(0.0, min(1.0, (pos.x() - bar.left()) / bar.width()))
-        if self.drag == "appvol" and self.music:
-            self.set_player_volume(f)
-        elif self.drag == "vol":
+        if self.drag == "vol":
             self.audio.set(f)
             self.vol = self.audio.read()
             if self.toast and self.toast["kind"] == "volume":
@@ -1993,26 +1952,6 @@ class Island(QWidget):
         p.drawText(QRectF(x, r.top() + 46, w, 18), Qt.AlignLeft | Qt.AlignVCenter,
                    elide(s.get("artist") or "", font(12, "Segoe UI"), w))
         self.eq(p, r.right() - 40, r.top() + 33, playing, 16, 3.5)
-        level = self.player_volume()
-        if level is not None:  # громкость самого плеера: клик, перетаскивание или колесо над карточкой
-            p.save()
-            p.translate(x + 7, r.top() + 76)
-            p.scale(0.62, 0.62)
-            p.setOpacity(0.75)
-            self.speaker_icon(p, QPointF(0, 0), level, level <= 0)
-            p.restore()
-            vbar = QRectF(x + 22, r.top() + 74.5, min(130.0, w - 22), 3)
-            self.buttons["appvol"] = vbar.adjusted(-6, -9, 6, 9)
-            self.bars["appvol"] = vbar
-            p.setPen(Qt.NoPen)
-            p.setBrush(soft(40))
-            p.drawRoundedRect(vbar, 1.5, 1.5)
-            if level > 0:
-                vdone = QRectF(vbar.left(), vbar.top(), max(3.0, vbar.width() * level), vbar.height())
-                p.setBrush(with_alpha(FG, 0.85))
-                p.drawRoundedRect(vdone, 1.5, 1.5)
-                p.setBrush(FG)
-                p.drawEllipse(QPointF(vdone.right(), vdone.center().y()), 3.5, 3.5)
         # прогресс с бегущим светом
         pos, dur = self.music_pos(), s.get("duration") or 0
         bar = QRectF(r.left() + 58, r.top() + 98, r.width() - 116, 5)
