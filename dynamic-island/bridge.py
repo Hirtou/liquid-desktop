@@ -318,3 +318,4 @@ class Audio:
                 self.endpoint.SetMute(0, None)
         except Exception as _err:
             applog.error("bridge.Audio.change", _err)
+

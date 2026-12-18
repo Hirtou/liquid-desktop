@@ -352,7 +352,12 @@ class Activity:
         glass.user32.GetCursorPos(ctypes.byref(cur))
         # окно впереди (физ. пиксели): виджеты, которые оно закрывает целиком, не видны — их стекло не снимаем
         cover = self.front_cover()
+        # 10.12.2026: пока какой-то виджет тащат мышью, остальные экран не снимают (снимок тормозит DWM — перенос
+        # лагал); тащимый обновляет своё стекло сам из moveEvent
+        dragging = any(getattr(w, "_drag", None) is not None for w in self.widgets())
         for w in self.widgets():
+            if dragging:
+                break
             # кому пора — и заодно тем, кому скоро (до 40% интервала, не больше 0.2 с): один снимок монитора
             # на всех, а не по одному
             if w.interval is None or not w.isVisible() or w.isMinimized() \
@@ -384,7 +389,14 @@ class Activity:
                 # через размытие колыхание обоев почти не отличить, а процессор — вдвое свободнее
                 # 26.11.2026: частота — из «Частоты акрила» (было жёстко 300 мс ≈ 3 раза в секунду)
                 if getattr(w, "streak", 0) >= 2:
-                    interval = glass_ms()
+                    # 10.12.2026: не чаще 10 раз в секунду. Анимированные обои (сцена со снегопадом) при 30 Гц у 16
+                    # виджетов давали ~345 снимков и пересчётов в секунду: виджеты ~65% ядра, DWM ~40% («логает»).
+                    # Через размытие 10 и 30 кадров не отличить
+                    interval = max(glass_ms(), 100)
+            if getattr(w, "streak", 0) >= 2 and not boost:
+                # под стеклом идут живые обои (сцена со снегопадом): и когда мышь рядом — не чаще 10 раз в секунду.
+                # 10.12.2026 профиль: ~55% времени — снимки экрана (BitBlt) для 16 виджетов по 20–30 раз в секунду
+                interval = max(interval, 100)
             if boost:
                 interval = glass_ms()
                 fps = glass.wpe_fps() if activity.wpe else None
@@ -692,6 +704,11 @@ def set_custom(spec):
     skins.apply(skins.current_id(), spec, skins.glow_size_of(config.section("app"), skins.current_id()))
     redraw_skin()
     _save_soon()
+
+
+def snow_on():
+    """Снег на рабочем столе — отдельный переключатель, с любой темой (по умолчанию — у «Ёлки» и «Мороза»)."""
+    return bool(config.section("app").get("snow", skins.current_id() in ("xmas", "frost")))
 
 
 def set_glow_size(skin_id, value):
@@ -1536,10 +1553,19 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         super().moveEvent(event)
         self._rect_cache = None  # covered() — снова спросить Windows, где окно
         self.jelly_moved(QPoint(self.x(), self.y()))
+        if getattr(self, "_drag", None) is not None:  # тащат — с виджета сыплется снег (наведение и клик не трогают)
+            self.snow_shed()
         self.follow_backdrop()
         # и при перетаскивании — в фоне: снимок + стекло ~10–15 мс, а мышь шлёт сотни сдвигов в секунду;
         # считать на каждом сдвиге в главном потоке — окно не поспевало за мышью и дёргалось.
-        # Заказы склеиваются (rebuild: busy/pending) — стекло догоняет окно за кадр, окно едет без задержки
+        # Заказы склеиваются (rebuild: busy/pending) — стекло догоняет окно за кадр, окно едет без задержки.
+        # 10.12.2026: пока тащат мышью — не чаще 8 раз в секунду. Каждый заказ — снимок экрана (BitBlt), а он
+        # заставляет DWM ждать: на каждом сдвиге (сотни в секунду) перенос заметно лагал. Отпустили — сразу свежее
+        if getattr(self, "_drag", None) is not None:
+            now = time.monotonic()
+            if now - getattr(self, "_drag_glass_at", 0.0) < 0.125:
+                return
+            self._drag_glass_at = now
         self.rebuild()
 
     def resizeEvent(self, event):
@@ -1583,9 +1609,14 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
             kit.chip(p, QRectF(self.card()), chip[0], chip[1], bool(self.dark))
             p.end()
-        if skins.has_lights():
+        snowy = snow_on() and getattr(self, "snow_level", 0.0) >= 0.05
+        if snowy or skins.has_lights():
             p = ScaledPainter(self)
-            self._lights(p, QRectF(self.card()))
+            card = QRectF(self.card())
+            if snowy:
+                self._snowcap(p, card)
+            if skins.has_lights():
+                self._lights(p, card)
             p.end()
 
     def _lights(self, p, card):
@@ -1606,6 +1637,71 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             q = QPainter(img)
             q.setRenderHint(QPainter.Antialiasing)
             skins.paint_lights(q, QRectF(m, m, card.width(), card.height()), RADIUS, phase)
+            q.end()
+            _LIGHTS_CACHE[key] = img
+        p.drawImage(QPointF(card.left() - m, card.top() - m), img)
+
+    def snow_shed(self):
+        """Виджет тащат: с верхнего края сыплется снег — чем быстрее тащишь, тем больше; сугроб понемногу тает.
+        Комки рисует окно снегопада (liquid_snow.burst); если оно не идёт — сугроб осыпается разом (snow_crumble)."""
+        if not snow_on():
+            return
+        now, pos = time.monotonic(), self.pos()
+        last = getattr(self, "_shed_last", None)
+        self._shed_last = (now, pos)
+        if last is None or now - last[0] > 0.3:  # первый сдвиг этого перетаскивания
+            return
+        dt = max(1e-3, now - last[0])
+        dx, dy = pos.x() - last[1].x(), pos.y() - last[1].y()
+        dist = (dx * dx + dy * dy) ** 0.5
+        lvl = getattr(self, "snow_level", 0.0)
+        self._shed_acc = getattr(self, "_shed_acc", 0.0) + dist / 18 * max(lvl, 0.25)
+        n = int(self._shed_acc)
+        if n <= 0:
+            return
+        self._shed_acc -= n
+        try:
+            import snow
+            if not snow.shed(self, n, dx / dt, dy / dt):
+                self.snow_crumble()
+                return
+        except Exception as e:
+            applog.error("snow.shed", e)
+            return
+        new = max(0.0, lvl - dist / 2500)
+        self.snow_level = new
+        if round(new * 10) != round(lvl * 10):
+            self.update()
+
+    def snow_crumble(self):
+        """Виджет потащили — сугроб осыпается комками (их роняет snow.py)."""
+        lvl = getattr(self, "snow_level", 0.0)
+        if lvl < 0.08:
+            return
+        self.snow_level = 0.0
+        try:
+            import snow
+            snow.crumble(self, lvl)
+        except Exception as e:
+            applog.error("snow.crumble", e)
+        self.update()
+
+    def _snowcap(self, p, card):
+        """Сугроб на верхнем крае карточки: наметает со временем (snow_level 0..1, шаг 0.1 — одна картинка
+        на размер и высоту), рисуется готовой картинкой."""
+        res = p.device().devicePixelRatioF() * p.transform().m11()
+        m = 12
+        lvl = round(min(1.0, getattr(self, "snow_level", 0.0)) * 10) / 10
+        key = ("snow", round(card.width(), 2), round(res, 3), lvl)
+        img = _LIGHTS_CACHE.get(key)
+        if img is None:
+            img = QImage(max(1, round((card.width() + 2 * m) * res)), max(1, round(40 * res)),
+                         QImage.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(res)
+            img.fill(Qt.transparent)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.Antialiasing)
+            skins.paint_snowcap(q, QRectF(m, m, card.width(), card.height()), RADIUS, lvl)
             q.end()
             _LIGHTS_CACHE[key] = img
         p.drawImage(QPointF(card.left() - m, card.top() - m), img)
@@ -1806,9 +1902,20 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def swipe_end(self, dx):
         """Отпустили после свайпа вбок."""
 
+    def grab_move(self, pos):
+        """Тянут то, что захватил click (вернул "grab"): pos — в обычных координатах виджета."""
+
+    def grab_end(self, pos):
+        """Отпустили захваченное."""
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            if self.click(event.position() / self.scale()):  # кнопки виджета — в его обычных координатах
+            self._grab = False
+            hit = self.click(event.position() / self.scale())  # кнопки виджета — в его обычных координатах
+            if hit == "grab":  # ползунок: дальше мышь тянет его, а не виджет
+                self._grab = True
+                return
+            if hit:
                 return
             self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self._press = (event.globalPosition().toPoint(), event.position() / self.scale())
@@ -1830,6 +1937,9 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
                 prof("сдвиг мышью", t0)
 
     def _mouse_move(self, event):
+        if getattr(self, "_grab", False):
+            self.grab_move(event.position() / self.scale())
+            return
         if getattr(self, "_decide", False) and event.buttons() & Qt.LeftButton:
             d = event.globalPosition().toPoint() - self._press[0]
             if max(abs(d.x()), abs(d.y())) < 8:
@@ -1877,6 +1987,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         return pos + QPoint(dx if abs(dx) <= SNAP_DIST else 0, dy if abs(dy) <= SNAP_DIST else 0)
 
     def mouseReleaseEvent(self, event):
+        if getattr(self, "_grab", False):
+            self._grab = False
+            self.grab_end(event.position() / self.scale())
+            return
         self._decide = False
         self.jelly_release()
         if getattr(self, "_swipe", None) is not None:
@@ -1892,6 +2006,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
                 return
             self.cfg["x"], self.cfg["y"] = self.x(), self.y()
             config.save()
+            self._shed_last = None
+            self.rebuild()  # пока тащили, стекло обновлялось редко — сейчас свежее на новом месте
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)

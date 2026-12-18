@@ -776,7 +776,7 @@ class ThemeCard(QAbstractButton):
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
         if s.get("lights"):  # гирлянда «Ёлки» — в карточке неподвижная
-            skins.paint_lights(p, box, 18, 0, spacing=20.0, size=0.75)
+            skins.paint_lights(p, box, 18, 0, spacing=20.0, size=0.75, palette=s.get("lights"))
         # мини-виджет: кольцо акцента, время, кнопка-пилюля
         c = QPointF(ox + 50, box.center().y())
         R = 30

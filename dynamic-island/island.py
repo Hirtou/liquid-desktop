@@ -37,6 +37,7 @@ import sense
 import skins
 from bridge import (Audio, focus_cfg, focus_left, focus_length, focus_today, settings, timer_cfg, timer_left,
                     widgets)
+from spotify_vol import AppVolume, SpotifyVolume, ensure_flag as spotify_ensure_flag
 from media import Media, YT_MUSIC_URL, accent, glyph, player_uri, toggle_glyph
 
 POOL = ThreadPoolExecutor(max_workers=1)
@@ -91,7 +92,8 @@ SIZES = {("music", False): (236, H), ("music", True): (384, 156), ("music", "min
          ("call", False): (204, H), ("call", True): (372, 100),
          ("privacy", False): (236, H), ("privacy", True): (236, H),
          ("weather", False): (116, H), ("weather", True): (384, 164),
-         ("clock", False): (116, H), ("clock", True): (236, H)}  # «Всегда показывать»: время, наведи — и дата
+         ("clock", False): (116, H), ("clock", True): (236, H),
+         ("newyear", False): (150, H), ("newyear", True): (384, 132)}  # «Всегда показывать»: время, наведи — и дата
 # короткие сообщения: ширина; не раскрываются
 TOASTS = {"volume": 270, "clip": 300, "caps": 196, "device": 290, "island": 260, "weather": 300, "layout": 196,
           "shot": 340, "notif": 392}
@@ -99,6 +101,18 @@ TOAST_H = {"shot": 88, "notif": 68}     # скриншот — с крупным
 HANGUP = QColor("#ff3b30")      # красная «сбросить звонок»
 MIC, CAM = QColor("#ff9f0a"), QColor("#30d158")   # точки «микрофон / камера в работе», как на айфоне
 HOTKEY_ID = 1
+GOLD = QColor("#ffcf5a")
+# Новый год (10.12.2026): последняя минута года — отсчёт, полночь — салют в капсуле.
+# Для проверки: ISLAND_NY_TEST=N — часы острова считают, что до полуночи N секунд (с момента запуска).
+NY_SHIFT = 0.0
+if os.environ.get("ISLAND_NY_TEST"):
+    try:
+        from datetime import datetime as _dt
+        _n = _dt.now()
+        _mid = _dt(_n.year + 1, 1, 1)
+        NY_SHIFT = (_mid - _n).total_seconds() - float(os.environ["ISLAND_NY_TEST"])
+    except ValueError:
+        NY_SHIFT = 0.0
 
 
 FONT_K = 1.0  # размер текста (настройка «Размер текста», 80–140%)
@@ -277,6 +291,14 @@ class Island(QWidget):
         self.audio = Audio()
         self.vol = self.audio.read()
         self.audio_checked = time.monotonic()
+        self.app_volume = AppVolume()         # громкость плеера отдельно (Spotify и т.п.)
+        self.app_vol, self.app_vol_at = None, 0.0
+        self.comet = skins.Morph()            # полоска перемотки: комета <-> точка
+        self.spotify_vol = SpotifyVolume()    # а у Spotify — его собственный ползунок
+        # флаг доступности в запуск Spotify (его ползунок громкости виден только с ним) — только если включено
+        # в настройках острова («spotify_flag»): чужую программу без спроса не трогаем, по умолчанию выкл
+        if settings.get("spotify_flag", False):
+            spotify_ensure_flag()
         self.caps = screen.caps_lock()
         self.started = time.monotonic()
         self.weather_key = None
@@ -599,6 +621,11 @@ class Island(QWidget):
             # окно (видео, терминал); иначе остров дёргал невидимость и пересоздавал окно каждые пару секунд
             self.black_grabs = 0
             return False
+        if screen.fullscreen_monitor() is not None:
+            # впереди игра на весь экран: она в снимки не попадает, чёрное — это нормально. Окно не трогаем:
+            # пересоздание острова отбирало фокус, и игра сворачивалась (11.12.2026, War Thunder, громкость)
+            self.black_grabs = 0
+            return True
         self.black_grabs += 1
         self.bg_timer.setInterval(700)
         hwnd = int(self.winId())
@@ -824,12 +851,63 @@ class Island(QWidget):
     def wheelEvent(self, event):
         """Колесо над островом — громкость."""
         steps = event.angleDelta().y() / 120
+        if steps and self.view == ("music", True) and self.music:  # над раскрытой музыкой — громкость плеера
+            level = self.player_volume()
+            if level is not None:
+                self.set_player_volume(level + (0.1 if self.is_spotify() else 0.04) * steps)
+                return
         if steps:
             self.audio.change(0.02 * steps)
             self.vol = self.audio.read()
             self.show_toast("volume", 1.8)
 
     # ---------- что показывать ----------
+
+    def is_spotify(self):
+        return ((self.music or {}).get("app") or "").lower() == "spotify"
+
+    def set_player_volume(self, v):
+        v = max(0.0, min(1.0, v))
+        if self.is_spotify() and self.spotify_vol.read() is not None:
+            v = round(v, 1)  # у Spotify шаг 10%: точнее он не принимает
+            self.spotify_vol.set(v)
+        else:
+            self.app_volume.set((self.music or {}).get("app"), v)
+        self.app_vol, self.app_vol_at = v, time.monotonic()
+        self.repaint_area()
+
+    def player_volume(self):
+        """Громкость плеера: у Spotify — его ползунок, у остальных (и если Spotify запущен без флага) —
+        микшер Windows, не чаще раза в секунду. None — показать нечего."""
+        if self.is_spotify():
+            v = self.spotify_vol.read()
+            if v is not None:
+                return v
+        now = time.monotonic()
+        if now - self.app_vol_at > 1.0 and self.drag != "appvol":
+            self.app_vol_at = now
+            self.app_vol = self.app_volume.read((self.music or {}).get("app"))
+        return self.app_vol
+
+    def newyear_state(self):
+        """("count", секунд до полуночи) в последнюю минуту года, ("party", секунд после) первые 25 с нового —
+        иначе (None, 0). Время — местное, как у часов Windows."""
+        from datetime import datetime, timedelta
+        now = datetime.now() + timedelta(seconds=NY_SHIFT)
+        if now.month == 12 and now.day == 31:
+            left = (datetime(now.year + 1, 1, 1) - now).total_seconds()
+            if left <= 60:
+                return "count", left
+        elif now.month == 1 and now.day == 1:
+            since = (now - datetime(now.year, 1, 1)).total_seconds()
+            if since < 25:
+                return "party", since
+        return None, 0.0
+
+    def ny_year(self):
+        from datetime import datetime, timedelta
+        now = datetime.now() + timedelta(seconds=NY_SHIFT)
+        return now.year + 1 if now.month == 12 else now.year
 
     def peek(self, kind, seconds):
         self.peek_kind, self.peek_until = kind, time.monotonic() + seconds
@@ -891,6 +969,20 @@ class Island(QWidget):
         ts = self.timer_state(now)
         fs = self.focus_state(now)
         items = []
+        ny, ny_t = self.newyear_state() if settings.get("newyear", True) else (None, 0.0)
+        self.ny = (ny, ny_t)
+        if ny:
+            items.append((-0.5, "newyear", ny))
+            stage = "party" if ny == "party" else ("ten" if ny_t <= 10.5 else "count")
+            if stage != getattr(self, "ny_prev", None):
+                if stage == "ten":  # последние 10 секунд — крупно
+                    self.peek("newyear", ny_t + 0.6)
+                elif stage == "party":  # полночь — салют
+                    self.peek("newyear", 15)
+                    self.ripple(None, GOLD)
+            self.ny_prev = stage
+        else:
+            self.ny_prev = None
         if self.toast:
             items.append((-1, "toast", self.toast["kind"]))
         if ts == "done":
@@ -973,7 +1065,7 @@ class Island(QWidget):
         всплывашки, звонка, вопроса помощника, дозвеневшего таймера."""
         # звонок сам в линию не прячется — но если его смахнули вверх (call_hidden), прячется до конца звонка
         # время («Всегда показывать») — тоже: смахнул вверх — линия, клик по линии — время снова
-        return bool(settings.get("line", False)) and not self.expanded() and first != "toast" \
+        return bool(settings.get("line", False)) and not self.expanded() and first not in ("toast", "newyear") \
             and (first != "call" or getattr(self, "call_hidden", False)) and not self.calling()
 
     def draw_line(self, p, r, big):
@@ -1209,8 +1301,9 @@ class Island(QWidget):
             self.repaint_area()
             return
         self.vsync.stop()  # встало на место — дальше редкий таймер
-        if self.calling() or (playing and self.view[1]):
-            interval = 33
+        if self.calling() or (playing and self.view[1]) or (kind == "newyear" and self.view[1]) \
+                or self.comet.moving():
+            interval = 33  # салют и отсчёт крупно — плавно
         elif playing:
             interval = 66
         elif kind == "agent" or "agent" in self.primary()[1:2] or self.third == "agent":
@@ -1372,7 +1465,9 @@ class Island(QWidget):
         if bar is None or bar.width() <= 0:
             return
         f = max(0.0, min(1.0, (pos.x() - bar.left()) / bar.width()))
-        if self.drag == "vol":
+        if self.drag == "appvol" and self.music:
+            self.set_player_volume(f)
+        elif self.drag == "vol":
             self.audio.set(f)
             self.vol = self.audio.read()
             if self.toast and self.toast["kind"] == "volume":
@@ -1616,6 +1711,8 @@ class Island(QWidget):
             return CAM if (self.sense.state.get("cam")) else MIC
         if kind == "weather":
             return QColor("#5ab8ff")
+        if kind == "newyear":
+            return GOLD
         if kind == "toast" and self.toast:
             if self.toast["kind"] == "notif":
                 return QColor(self.toast.get("color", "#8e8e93"))
@@ -1896,6 +1993,26 @@ class Island(QWidget):
         p.drawText(QRectF(x, r.top() + 46, w, 18), Qt.AlignLeft | Qt.AlignVCenter,
                    elide(s.get("artist") or "", font(12, "Segoe UI"), w))
         self.eq(p, r.right() - 40, r.top() + 33, playing, 16, 3.5)
+        level = self.player_volume()
+        if level is not None:  # громкость самого плеера: клик, перетаскивание или колесо над карточкой
+            p.save()
+            p.translate(x + 7, r.top() + 76)
+            p.scale(0.62, 0.62)
+            p.setOpacity(0.75)
+            self.speaker_icon(p, QPointF(0, 0), level, level <= 0)
+            p.restore()
+            vbar = QRectF(x + 22, r.top() + 74.5, min(130.0, w - 22), 3)
+            self.buttons["appvol"] = vbar.adjusted(-6, -9, 6, 9)
+            self.bars["appvol"] = vbar
+            p.setPen(Qt.NoPen)
+            p.setBrush(soft(40))
+            p.drawRoundedRect(vbar, 1.5, 1.5)
+            if level > 0:
+                vdone = QRectF(vbar.left(), vbar.top(), max(3.0, vbar.width() * level), vbar.height())
+                p.setBrush(with_alpha(FG, 0.85))
+                p.drawRoundedRect(vdone, 1.5, 1.5)
+                p.setBrush(FG)
+                p.drawEllipse(QPointF(vdone.right(), vdone.center().y()), 3.5, 3.5)
         # прогресс с бегущим светом
         pos, dur = self.music_pos(), s.get("duration") or 0
         bar = QRectF(r.left() + 58, r.top() + 98, r.width() - 116, 5)
@@ -1904,36 +2021,9 @@ class Island(QWidget):
             self.bars["seek"] = bar
             if self.drag == "seek":  # тянут — показываем, куда, пока не отпустят
                 pos = self.drag_value * dur
-        p.setPen(Qt.NoPen)
-        p.setBrush(soft(46))
-        p.drawRoundedRect(bar, 2.5, 2.5)
-        if dur:
-            done = QRectF(bar.left(), bar.top(), max(5.0, bar.width() * min(1, pos / dur)), bar.height())
-            grad = QLinearGradient(done.topLeft(), done.topRight())
-            grad.setColorAt(0, with_alpha(color, 0.75))
-            grad.setColorAt(1, FG)
-            p.setBrush(grad)
-            p.drawRoundedRect(done, 2.5, 2.5)
-            if playing:  # свет бежит по пройденному к бегунку
-                t = (time.monotonic() % 2.4) / 2.4
-                hx = done.left() + done.width() * ease(t)
-                light = QRadialGradient(QPointF(hx, done.center().y()), 18)
-                light.setColorAt(0, QColor(255, 255, 255, int(200 * (1 - t))))
-                light.setColorAt(1, QColor(255, 255, 255, 0))
-                p.save()
-                clip = QPainterPath()
-                clip.addRoundedRect(done, 2.5, 2.5)
-                p.setClipPath(clip, Qt.IntersectClip)
-                p.fillRect(done, light)
-                p.restore()
-            knob = QPointF(done.right(), done.center().y())
-            halo = QRadialGradient(knob, 12)
-            halo.setColorAt(0, with_alpha(color.lighter(150), 0.55))
-            halo.setColorAt(1, with_alpha(color, 0))
-            p.setBrush(halo)
-            p.drawEllipse(knob, 12, 12)
-            p.setBrush(FG)
-            p.drawEllipse(knob, 4.5, 4.5)
+        # комета: нажали на полоску — стягивается в точку, её и тянут
+        self.comet.set(1 if self.drag == "seek" else 0)
+        skins.paint_comet(p, bar, pos / dur if dur else 0.0, FG, self.comet.value())
         p.setFont(font(11, "Bahnschrift"))
         p.setPen(DIM)
         p.drawText(QRectF(r.left() + 12, bar.center().y() - 8, 40, 16), Qt.AlignRight | Qt.AlignVCenter, mmss(pos))
@@ -2047,6 +2137,107 @@ class Island(QWidget):
         p.setPen(DIM)
         p.drawText(QRectF(r.left() + 30 + tw, r.top(), r.width() - tw - 50, r.height()),
                    Qt.AlignRight | Qt.AlignVCenter, date)
+
+    # ---------- Новый год ----------
+
+    def tree_icon(self, p, c, size=11.0):
+        """Ёлочка: три яруса, звёздочка сверху."""
+        p.save()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#30d158"))
+        for i, (w, y) in enumerate(((0.55, -0.55), (0.8, -0.15), (1.0, 0.3))):
+            path = QPainterPath()
+            path.moveTo(c.x(), c.y() + (y - 0.45) * size)
+            path.lineTo(c.x() + w * size * 0.75, c.y() + y * size + 0.25 * size)
+            path.lineTo(c.x() - w * size * 0.75, c.y() + y * size + 0.25 * size)
+            path.closeSubpath()
+            p.drawPath(path)
+        p.setBrush(QColor("#8a5a2b"))
+        p.drawRect(QRectF(c.x() - size * 0.12, c.y() + size * 0.55, size * 0.24, size * 0.3))
+        p.setBrush(GOLD)
+        p.drawEllipse(QPointF(c.x(), c.y() - size * 1.0), size * 0.16, size * 0.16)
+        p.restore()
+
+    def fireworks(self, p, r, t):
+        """Салют внутри капсулы: вспышки в разных местах, искры разлетаются и гаснут. t — секунд после полуночи."""
+        import random as _r
+        cols = ["#ffcf5a", "#ff5a6e", "#5ad1ff", "#7dff8a", "#ffffff", "#ff9f2e", "#c77dff"]
+        p.save()
+        p.setPen(Qt.NoPen)
+        for j in range(int(t / 0.45) + 1):
+            u = t - j * 0.45
+            if u < 0 or u > 1.6:
+                continue
+            rnd = _r.Random(j * 7919 + 13)
+            cx = r.left() + r.width() * rnd.uniform(0.1, 0.9)
+            cy = r.top() + r.height() * rnd.uniform(0.2, 0.6)
+            col = QColor(rnd.choice(cols))
+            R = min(r.width(), r.height()) * rnd.uniform(0.35, 0.55)
+            rr = R * (1 - math.exp(-3.5 * u))
+            a = max(0.0, min(1.0, 1 - (u - 0.7) / 0.9))
+            for k in range(34):
+                ang = k / 34 * 6.283 + rnd.uniform(-0.1, 0.1)
+                sp = rnd.uniform(0.6, 1.0)
+                col.setAlpha(int(255 * a))
+                p.setBrush(col)
+                p.drawEllipse(QPointF(cx + math.cos(ang) * rr * sp, cy + math.sin(ang) * rr * sp + 14 * u * u),
+                              2.2, 2.2)
+        p.restore()
+
+    def draw_newyear(self, p, r, big):
+        ny, t = getattr(self, "ny", (None, 0.0))
+        year = str(self.ny_year())
+        if not big:
+            self.tree_icon(p, QPointF(r.left() + 24, r.center().y() + 1), 9)
+            if ny == "count":
+                sec = max(0, math.ceil(t))
+                text = f"0:{sec:02d}"
+            else:
+                text = year
+            p.setPen(GOLD)
+            p.setFont(font(17, "Bahnschrift SemiBold"))
+            p.drawText(QRectF(r.left() + 40, r.top(), r.width() - 52, r.height()), Qt.AlignCenter, text)
+            return
+        if ny == "party":
+            self.fireworks(p, r, t)
+            k = min(1.0, t / 0.5)
+            p.save()
+            p.translate(r.center().x(), r.top() + 58)
+            sc = 0.6 + 0.4 * (1 - math.exp(-6 * k) * math.cos(10 * k))
+            p.scale(sc, sc)
+            p.setPen(GOLD)
+            p.setFont(font(46, "Bahnschrift SemiBold"))
+            p.drawText(QRectF(-150, -32, 300, 64), Qt.AlignCenter, year)
+            p.restore()
+            p.setPen(FG)
+            p.setFont(font(17))
+            p.drawText(QRectF(r.left(), r.top() + 92, r.width(), 28), Qt.AlignCenter, tr("С Новым годом!"))
+            return
+        sec = max(0, math.ceil(t))
+        frac = sec - t  # 0..1 внутри секунды: цифра «выпрыгивает» в начале
+        self.tree_icon(p, QPointF(r.left() + 40, r.top() + 46), 15)
+        p.setPen(DIM)
+        p.setFont(font(13))
+        p.drawText(QRectF(r.left() + 70, r.top() + 26, 200, 20), Qt.AlignLeft | Qt.AlignVCenter, tr("До Нового года"))
+        p.setPen(GOLD)
+        p.setFont(font(15, "Bahnschrift SemiBold"))
+        p.drawText(QRectF(r.left() + 70, r.top() + 48, 200, 22), Qt.AlignLeft | Qt.AlignVCenter, year)
+        p.save()
+        cx, cy = r.right() - 80, r.top() + 64
+        sc = 1.0 + 0.25 * max(0.0, 1 - (1 - frac) / 0.25) if sec <= 10 else 1.0
+        p.translate(cx, cy)
+        p.scale(sc, sc)
+        p.setPen(FG)
+        p.setFont(font(54 if sec <= 10 else 40, "Bahnschrift SemiBold"))
+        p.drawText(QRectF(-80, -40, 160, 80), Qt.AlignCenter, str(sec) if sec <= 10 else f"0:{sec:02d}")
+        p.restore()
+        # полоска: сколько осталось от последней минуты
+        bar = QRectF(r.left() + 24, r.bottom() - 26, r.width() - 48, 5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(with_alpha(FG, 0.15))
+        p.drawRoundedRect(bar, 2.5, 2.5)
+        p.setBrush(GOLD)
+        p.drawRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * max(0.0, min(1.0, 1 - t / 60)), 5), 2.5, 2.5)
 
     def draw_timer(self, p, r, big):
         st, left, frac, color = self.timer_look()
@@ -2661,6 +2852,9 @@ class Island(QWidget):
                 p.setPen(FG)
                 p.drawText(QRectF(cc.x() + 14, r.top(), r.right() - cc.x() - 20, r.height()),
                            Qt.AlignCenter, text)
+            return
+        if kind == "newyear":
+            self.tree_icon(p, QPointF(c.x(), c.y() + 1), 8)
             return
         if kind == "weather":
             wx = getattr(self, "wx", None) or {}

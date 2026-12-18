@@ -269,6 +269,101 @@ def _pidl_icon_index(path, sfi):
             ole32.CoTaskMemFree(pidl)
 
 
+def _icon_from_file(f, idx=0):
+    """Значок из файла: .ico/.png — картинкой (самый крупный кадр), exe/dll — SHDefExtractIcon в 256 px."""
+    from PySide6.QtGui import QImageReader
+    if f.lower().endswith((".ico", ".png", ".jpg", ".bmp")):
+        r = QImageReader(f)
+        best = None
+        for _ in range(max(1, r.imageCount())):
+            img = r.read()
+            if not img.isNull() and (best is None or img.width() > best.width()):
+                best = img
+            if not r.jumpToNextImage():
+                break
+        return best
+    shell32, user32 = ctypes.windll.shell32, ctypes.windll.user32
+    shell32.SHDefExtractIconW.argtypes = [wt.LPCWSTR, ctypes.c_int, wt.UINT, ctypes.POINTER(wt.HICON),
+                                          ctypes.POINTER(wt.HICON), wt.UINT]
+    shell32.SHDefExtractIconW.restype = ctypes.c_long
+    user32.DestroyIcon.argtypes = [wt.HICON]
+    h = wt.HICON()
+    if shell32.SHDefExtractIconW(f, idx, 0, ctypes.byref(h), None, 256 | (16 << 16)) != 0 or not h:
+        return None
+    try:
+        img = QImage.fromHICON(int(h.value))
+    finally:
+        user32.DestroyIcon(h)
+    return None if img.isNull() else img
+
+
+def _icon_spec(spec):
+    """«C:\\путь\\app.exe,-101» / «"путь",0» -> (путь, номер) или None, если файла нет."""
+    spec = os.path.expandvars((spec or "").strip())
+    idx = 0
+    if spec.startswith('"'):
+        path, _, rest = spec[1:].partition('"')
+        rest = rest.lstrip(", ")
+        idx = int(rest) if rest.lstrip("-").isdigit() else 0
+    else:
+        path, _, rest = spec.rpartition(",")
+        if path and rest.strip().lstrip("-").isdigit():
+            idx = int(rest)
+        else:
+            path = spec
+    return (path, idx) if path and os.path.isfile(path) else None
+
+
+def _url_icon(path):
+    """Значок ярлыка-ссылки (.url) — сами, а не через Windows: та рисует глобус, если в ярлыке нет IconFile
+    (Epic Games: «com.epicgames.launcher://…»), он в интернете или файл помечен «скачан из интернета»
+    (11.12.2026: Fortnite и программы с GitHub у тестера — земной шарик). Порядок: IconFile, затем значок
+    программы, которая открывает такие ссылки (Epic Games Launcher, Steam…). None — пусть решает Windows."""
+    import configparser
+    import winreg
+    raw = open(path, "rb").read()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8", "replace")
+    cp = configparser.RawConfigParser(strict=False, interpolation=None)
+    cp.optionxform = str.lower
+    try:
+        cp.read_string(text)
+    except configparser.Error:
+        return None
+    sec = cp["InternetShortcut"] if cp.has_section("InternetShortcut") else {}
+    tries = []
+    icon = (sec.get("iconfile") or "").strip().strip('"')
+    if icon and not icon.lower().startswith(("http:", "https:", "\\\\")):
+        idx = sec.get("iconindex", "0").strip()
+        found = _icon_spec(f'"{icon}",{idx if idx.lstrip("-").isdigit() else 0}')
+        if found:
+            tries.append(found)
+    url = (sec.get("url") or "").strip()
+    scheme = url.split(":", 1)[0].lower() if ":" in url else ""
+    if scheme and scheme not in ("http", "https", "file", "ftp", "mailto"):
+        for sub in ("DefaultIcon", r"shell\open\command"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme + "\\" + sub) as k:
+                    val = winreg.QueryValueEx(k, "")[0]
+            except OSError:
+                continue
+            if sub != "DefaultIcon":  # команда: "C:\\…\\app.exe" "%1" — значок самой программы
+                val = val.strip()
+                val = val[1:].split('"', 1)[0] if val.startswith('"') else val.split(" ", 1)[0]
+            found = _icon_spec(val)
+            if found:
+                tries.append(found)
+                break
+    for f, idx in tries:
+        try:
+            img = _icon_from_file(f, idx)
+        except Exception as err:
+            applog.error("folder._url_icon", err)
+            img = None
+        if img is not None:
+            return img
+    return None
+
+
 def _uptime():
     """Сколько секунд работает Windows."""
     ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
@@ -291,8 +386,9 @@ def _cache_name(path):
         stamp = f"{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         stamp = "-"
-    # «v2» (26.11.2026): старый кэш мог хранить пустые значки, снятые сразу после включения ПК — снять заново
-    return os.path.join(CACHE, hashlib.sha1(f"v2|{path.lower()}|{stamp}".encode("utf-8")).hexdigest()[:20] + ".png")
+    # «v2» (26.11.2026): старый кэш мог хранить пустые значки, снятые сразу после включения ПК — снять заново;
+    # «v3» (11.12.2026): у ярлыков-ссылок в кэше лежал земной шарик — снять заново своим способом
+    return os.path.join(CACHE, hashlib.sha1(f"v3|{path.lower()}|{stamp}".encode("utf-8")).hexdigest()[:20] + ".png")
 
 
 class IconLoader(QObject):
@@ -365,8 +461,10 @@ class IconLoader(QObject):
             path = self.jobs.get()
             img = None
             try:
-                big = _shell_icon(path, 4)
-                img = big if big is not None and _filled(big) >= 100 else (_shell_icon(path, 2) or big)
+                img = _url_icon(path) if path.lower().endswith(".url") else None
+                if img is None:
+                    big = _shell_icon(path, 4)
+                    img = big if big is not None and _filled(big) >= 100 else (_shell_icon(path, 2) or big)
                 if img is not None:
                     img = img.scaled(ICON_PX, ICON_PX, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                     if _uptime() > 120:

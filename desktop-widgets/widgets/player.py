@@ -6,6 +6,7 @@
 один раз войти в Spotify в браузере. У YouTube Music открытого API для лайков нет, сердечка у него нет.
 """
 import applog
+import skins
 from lang import tr
 import asyncio
 import ctypes
@@ -14,6 +15,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen
 
@@ -314,11 +316,41 @@ def accent(img):
     return QColor(int(r / n), int(g / n), int(b / n))
 
 
+WAVE_N = 28  # полосок в волне
+
+
+def spotify_vol_spotify():
+    import spotify_vol
+    return spotify_vol.spotify()
+
+
+def draw_speaker(p, c, color, level):
+    """Маленький динамик: корпус и одна-две дуги по громкости (ноль — без дуг)."""
+    p.save()
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    body = QPainterPath(QPointF(c.x() - 5, c.y() - 2))
+    body.lineTo(c.x() - 2.6, c.y() - 2)
+    body.lineTo(c.x() + 0.6, c.y() - 4.8)
+    body.lineTo(c.x() + 0.6, c.y() + 4.8)
+    body.lineTo(c.x() - 2.6, c.y() + 2)
+    body.lineTo(c.x() - 5, c.y() + 2)
+    body.closeSubpath()
+    p.drawPath(body)
+    p.setBrush(Qt.NoBrush)
+    for i, rad in enumerate((3.0, 5.6)):
+        if level > (0.01 if i == 0 else 0.5):
+            p.setPen(QPen(color, 1.2, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(QRectF(c.x() + 0.6 - rad, c.y() - rad, 2 * rad, 2 * rad), -50 * 16, 100 * 16)
+    p.restore()
+
+
 class PlayerWidget(DesktopWidget):
     key = "player"
     title = tr("Плеер")
     description = tr("Spotify, YouTube Music, Яндекс Музыка, SoundCloud: обложка, трек, кнопки")
     liked_ready = Signal(object, object, object)  # (песня, id трека, в любимых?) — из фонового потока
+    next_ready = Signal(object, object)           # (песня, (название, исполнители) или None) — из потока
     login_done = Signal(object)                   # None — вошли, иначе текст ошибки
     save_cfg = Signal()                           # записать настройки — в главном потоке
 
@@ -331,6 +363,15 @@ class PlayerWidget(DesktopWidget):
         self.source = None
         self.color = None
         self.buttons = {}
+        self.comet = skins.Morph()  # полоска перемотки: комета, а когда тянут — точка
+        self.seek_to = None         # куда тянут (0..1), пока держат
+        self.seek_bar = QRectF()
+        self.vol_bar = QRectF()     # ползунок громкости (между временем) и что тянут: "seek" / "vol"
+        self.grabbing = None
+        self.next_up = None         # (песня, (название, исполнители)) — «Дальше» из очереди Spotify
+        self.wave = np.zeros(WAVE_N, np.float32)  # волна под музыку: уровни полосок 0..1
+        self.wave_on = False        # снимаем звук (audio_capture), пока играет и виджет виден
+        self.wave_timer = QTimer(self, interval=66, timeout=self.wave_tick)
         Media.get().changed.connect(self.on_state)
         self.tick = QTimer(self, interval=1000, timeout=self.on_tick)  # бегунок прогресса
         self.tick.start()
@@ -338,6 +379,7 @@ class PlayerWidget(DesktopWidget):
         self.like = {"key": None, "id": None, "liked": None}  # сердечко: для какой песни, id в Spotify, в любимых?
         self.api = None
         self.liked_ready.connect(self.on_liked)
+        self.next_ready.connect(self.on_next)
         self.login_done.connect(self.on_login)
         self.save_cfg.connect(config.save)
 
@@ -359,6 +401,7 @@ class PlayerWidget(DesktopWidget):
                 self.like = {"key": state["key"], "id": None, "liked": None}
                 if self.source == "spotify":  # лайки есть только у Spotify
                     self.check_like()
+                    self.check_next()
                 self.update()
         # опрос приходит раз в секунду; играет — бегунок и так перерисует on_tick
         sig = None if not state else tuple(state.get(k) for k in ("key", "playing", "shuffle", "repeat", "error",
@@ -367,6 +410,112 @@ class PlayerWidget(DesktopWidget):
         if sig != self.shown and not (state and state.get("playing") and sig[:-2] == (self.shown or ())[:-2]):
             self.update()
         self.shown = sig
+        if state and state.get("playing") and self.isVisible():
+            if not self.wave_timer.isActive():
+                self.wave_timer.start()
+
+    # ---------- волна под музыку ----------
+
+    def wave_tick(self):
+        """15 кадров в секунду, пока играет: спектр из audio_capture (общий с «Визуализатором»). Пауза, закрыт
+        окном, скрыт — звук не снимаем, полоски опадают и таймер встаёт."""
+        from audio_capture import spectrum
+        live = bool(self.state and self.state.get("playing")) and self.isVisible() and not activity.covered(self)
+        if live and not self.wave_on:
+            spectrum.acquire()
+            self.wave_on = True
+        elif not live and self.wave_on:
+            spectrum.release()
+            self.wave_on = False
+        raw = spectrum.bands(WAVE_N, 50.0, 6000.0) if self.wave_on else np.zeros(WAVE_N, np.float32)
+        # автоусиление: от недавнего максимума (медленно забывается) — тихая музыка (Spotify на 10%) тоже видна
+        # и каждая полоска — от своего максимума (высокие частоты всегда тише — правая половина стояла бы)
+        self.wave_peak = max(float(raw.max()), getattr(self, "wave_peak", 0.0) * 0.995, 0.12)
+        band = getattr(self, "band_peak", None)
+        self.band_peak = band = np.maximum(raw, (band if band is not None else raw) * 0.995)
+        ref = np.maximum(0.5 * band + 0.5 * self.wave_peak, 0.08)
+        target = np.clip((raw - 0.02) / (ref - 0.02), 0, 1) ** 1.5
+        self.wave = np.maximum(target, self.wave * 0.82)  # вверх сразу, вниз плавно
+        if not live and float(self.wave.max()) < 0.01:
+            self.wave[:] = 0
+            self.wave_timer.stop()
+        self.update()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.wave_on:
+            from audio_capture import spectrum
+            spectrum.release()
+            self.wave_on = False
+
+    def draw_wave(self, p, rect, color):
+        """Полоски по высоте rect (от средней линии вверх и вниз), цветом обложки."""
+        n = WAVE_N
+        if rect.height() < 4 or not float(self.wave.max()):
+            return
+        step = rect.width() / n
+        bw = max(1.5, step * 0.5)
+        c = QColor(color)
+        c.setAlphaF(0.55)
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        mid, half = rect.center().y(), rect.height() / 2
+        for i, v in enumerate(self.wave):
+            hh = max(0.0, float(v)) * half
+            if hh < 0.6:
+                continue
+            p.drawRoundedRect(QRectF(rect.left() + i * step + (step - bw) / 2, mid - hh, bw, 2 * hh), bw / 2, bw / 2)
+
+    # ---------- громкость ----------
+
+    def volume(self):
+        """(объект громкости, шаг колеса) для того, что играет (см. spotify_vol.make)."""
+        import spotify_vol
+        return spotify_vol.make((self.state or {}).get("app"))
+
+    def set_volume(self, v):
+        vol, _step = self.volume()
+        v = max(0.0, min(1.0, v))
+        if vol is spotify_vol_spotify():
+            v = round(v, 1)  # у Spotify шаг 10%
+            vol.set(v)
+        else:
+            vol.set((self.state or {}).get("app"), v)
+        self.vol_shown, self.vol_at = v, time.monotonic()
+        self.update()
+
+    def read_volume(self):
+        if self.grabbing == "vol" or time.monotonic() - getattr(self, "vol_at", 0.0) < 1.0:
+            return getattr(self, "vol_shown", None)
+        vol, _step = self.volume()
+        v = vol.read() if vol is spotify_vol_spotify() else vol.read((self.state or {}).get("app"))
+        self.vol_shown, self.vol_at = v, time.monotonic()
+        return v
+
+    def wheelEvent(self, event):
+        steps = event.angleDelta().y() / 120
+        level = self.read_volume() if self.state and "key" in self.state else None
+        if steps and level is not None:
+            self.set_volume(level + self.volume()[1] * steps)
+
+    # ---------- «Дальше» (очередь Spotify) ----------
+
+    def check_next(self):
+        api = self.spotify()
+        key = self.like["key"]
+        if key is None or not api.can_queue():
+            return
+
+        def work():
+            try:
+                self.next_ready.emit(key, api.up_next())
+            except Exception as _err:
+                applog.error("player.check_next", _err)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_next(self, key, item):
+        self.next_up = (key, item) if item else None
+        self.update()
 
     # ---------- мышь ----------
 
@@ -383,11 +532,16 @@ class PlayerWidget(DesktopWidget):
                     open_uri(SOUNDCLOUD_URL)
                 elif name == "like":
                     self.toggle_like()
-                elif name == "seek":  # клик по полоске — перемотка туда
-                    sec = (pos.x() - rect.left()) / rect.width() * self.state["duration"]
-                    Media.get().command("seek", sec)
-                    self.state = {**self.state, "position": sec, "read": time.monotonic()}
-                    self.update()
+                elif name == "vol":  # ползунок громкости — тянем
+                    self.grabbing = "vol"
+                    self.set_volume(self.bar_frac(self.vol_bar, pos))
+                    return "grab"
+                elif name == "seek":  # полоска: комета стягивается в точку, тянем; перемотка — когда отпустят
+                    self.grabbing = "seek"
+                    self.seek_to = self.seek_frac(pos)
+                    self.comet.set(1)
+                    self.animate_comet()
+                    return "grab"
                 elif name in ("shuffle", "repeat"):  # сразу показать новое состояние, не ждать опроса
                     value = (not self.state["shuffle"]) if name == "shuffle" else {0: 2, 2: 1, 1: 0}[self.state["repeat"]]
                     Media.get().command(name, value)
@@ -401,6 +555,42 @@ class PlayerWidget(DesktopWidget):
                         self.update()
                 return True
         return False
+
+    @staticmethod
+    def bar_frac(bar, pos):
+        return max(0.0, min(1.0, (pos.x() - bar.left()) / bar.width())) if bar.width() > 0 else 0.0
+
+    def seek_frac(self, pos):
+        return self.bar_frac(self.seek_bar, pos)
+
+    def grab_move(self, pos):
+        if self.grabbing == "vol":
+            self.set_volume(self.bar_frac(self.vol_bar, pos))
+            return
+        if self.seek_to is not None:
+            self.seek_to = self.seek_frac(pos)
+            self.update()
+
+    def grab_end(self, pos):
+        was, self.grabbing = self.grabbing, None
+        if was == "vol":
+            self.set_volume(self.bar_frac(self.vol_bar, pos))
+            return
+        if self.seek_to is None:
+            return
+        frac, self.seek_to = self.seek_frac(pos), None
+        if self.state and self.state.get("duration"):
+            sec = frac * self.state["duration"]
+            Media.get().command("seek", sec)
+            self.state = {**self.state, "position": sec, "read": time.monotonic()}
+        self.comet.set(0)
+        self.animate_comet()
+
+    def animate_comet(self):
+        """Комета <-> точка: кадры, пока идёт переход (обычный бегунок перерисовывается раз в секунду)."""
+        self.update()
+        if self.comet.moving():
+            QTimer.singleShot(16, self.animate_comet)
 
     def double_click(self):
         open_player(self.state)
@@ -610,23 +800,48 @@ class PlayerWidget(DesktopWidget):
         p.drawText(QRectF(x, r.top() + 36, w, 18), Qt.AlignLeft | Qt.AlignVCenter,
                    QFontMetricsF(small).elidedText(s["artist"] or "", Qt.ElideRight, w))
 
-        # прогресс
-        pos, dur = self.position(), s["duration"]
-        bar = QRectF(x, r.top() + 66, w, 4)
-        track = QColor(fg)
-        track.setAlpha(45)
-        p.setPen(Qt.NoPen)
-        p.setBrush(track)
-        p.drawRoundedRect(bar, 2, 2)
-        if dur and s.get("can_seek"):
-            self.buttons["seek"] = bar.adjusted(-4, -8, 4, 8)  # по тонкой полоске легко промахнуться
-        if dur:
-            done = QRectF(bar.left(), bar.top(), bar.width() * min(1, pos / dur), bar.height())
-            p.setBrush(fg)
-            p.drawRoundedRect(done, 2, 2)
-            p.drawEllipse(QPointF(done.right(), bar.center().y()), 5, 5)
         tiny = QFont("Segoe UI")
         tiny.setPixelSize(10)
+        # «Дальше: …» из очереди Spotify (нужен вход), под ним — волна под музыку до полоски перемотки
+        wave_top = r.top() + 58
+        nxt = self.next_up[1] if self.next_up and self.next_up[0] == self.like["key"] else None
+        if nxt:
+            label = QFont("Segoe UI")
+            label.setPixelSize(11)
+            p.setFont(label)
+            p.setPen(dim)
+            text = tr("Дальше: {}").format(nxt[0] + (" — " + nxt[1] if nxt[1] else ""))
+            p.drawText(QRectF(x, r.top() + 55, w, 14), Qt.AlignLeft | Qt.AlignVCenter,
+                       QFontMetricsF(label).elidedText(text, Qt.ElideRight, w))
+            wave_top = r.top() + 72
+        self.draw_wave(p, QRectF(x, wave_top, w, r.top() + 86 - wave_top), self.color or fg)
+
+        # прогресс
+        pos, dur = self.position(), s["duration"]
+        bar = QRectF(x, r.top() + 90, w, 4)
+        self.seek_bar = bar
+        if dur and s.get("can_seek"):
+            self.buttons["seek"] = bar.adjusted(-4, -8, 4, 8)  # по тонкой полоске легко промахнуться
+        if dur and self.seek_to is not None:  # тянут — время и точка там, куда тянут
+            pos = self.seek_to * dur
+        skins.paint_comet(p, bar, pos / dur if dur else 0.0, fg, self.comet.value())
+        # громкость — между временем: динамик и тонкий ползунок (у Spotify — его собственный)
+        level = self.read_volume()
+        if level is not None:
+            vy = bar.bottom() + 11
+            vbar = QRectF(x + w / 2 - 30, vy - 1.5, 66, 3)
+            self.vol_bar = vbar
+            self.buttons["vol"] = vbar.adjusted(-8, -8, 6, 8)
+            draw_speaker(p, QPointF(vbar.left() - 11, vy), dim, level)
+            p.setPen(Qt.NoPen)
+            tr_c = QColor(fg)
+            tr_c.setAlphaF(0.2)
+            p.setBrush(tr_c)
+            p.drawRoundedRect(vbar, 1.5, 1.5)
+            if level > 0:
+                p.setBrush(fg)
+                p.drawRoundedRect(QRectF(vbar.left(), vbar.top(), max(3.0, vbar.width() * level), 3), 1.5, 1.5)
+                p.drawEllipse(QPointF(vbar.left() + vbar.width() * level, vy), 3.5, 3.5)
         p.setFont(tiny)
         p.setPen(dim)
         p.drawText(QRectF(x, bar.bottom() + 4, 60, 14), Qt.AlignLeft | Qt.AlignVCenter, mmss(pos))

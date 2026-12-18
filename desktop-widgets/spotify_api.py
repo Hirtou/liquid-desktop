@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = 8765
 REDIRECT = f"http://127.0.0.1:{PORT}/callback"
-SCOPES = "user-library-read user-library-modify user-read-currently-playing"
+SCOPES = "user-library-read user-library-modify user-read-currently-playing user-read-playback-state"
 ACCOUNTS = "https://accounts.spotify.com"
 API = "https://api.spotify.com/v1"
 
@@ -110,6 +110,8 @@ class Spotify:
         self.cfg["expires"] = time.time() + int(tok.get("expires_in", 3600)) - 60
         if tok.get("refresh_token"):
             self.cfg["refresh_token"] = tok["refresh_token"]
+        if tok.get("scope") is not None:
+            self.cfg["scope"] = tok["scope"]  # что разрешили: очередь («Дальше») — только с user-read-playback-state
         self.save()
 
     def token(self):
@@ -155,3 +157,21 @@ class Spotify:
 
     def set_liked(self, track_id, on):
         self.call("PUT" if on else "DELETE", "/me/tracks?ids=" + track_id)
+
+    def can_queue(self):
+        """Разрешено ли читать очередь. Старый вход (до 11.12.2026) — нет, пока не войдут заново.
+        Область доступа узнаётся при обновлении ключа — неизвестна, значит, пробуем."""
+        sc = self.cfg.get("scope")
+        return self.logged_in() and (sc is None or "user-read-playback-state" in sc)
+
+    def up_next(self):
+        """Следующий в очереди: (название, исполнители) или None. Нужен доступ user-read-playback-state
+        (добавлен 11.12.2026: вошедшим раньше — выйти и войти снова, иначе Spotify ответит 403)."""
+        d = self.call("GET", "/me/player/queue")
+        q = (d or {}).get("queue") or []
+        item = q[0] if q else None
+        if not item:
+            return None
+        who = ", ".join(a.get("name", "") for a in item.get("artists", [])) or \
+            (item.get("show") or {}).get("name", "")
+        return item.get("name", ""), who

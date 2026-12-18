@@ -68,6 +68,16 @@
  "Авто (по обоям)": "Auto (by wallpaper)",
  "Акрил": "Acrylic",
  "Иней": "Frost",
+ "Мороз": "Frost",
+ "ледяное, холодная гирлянда": "icy, cold string lights",
+ "С любой темой. Падает над обоями (рисует видеокарта), на виджетах наметает сугробы — потащи виджет, и снег осыплется. В игре и под развёрнутым окном стоит": "Works with any theme. Falls over the wallpaper (drawn by the graphics card) and piles up on the widgets; drag a widget and its snow crumbles off. Pauses during games and under maximized windows",
+ "Сугробы на виджетах": "Snowdrifts on widgets",
+ "С любой темой. Снег понемногу наметает на виджеты — наведи, и он осыплется. Процессор почти не тратит": "Works with any theme. Snow slowly piles up on the widgets; hover over one and it crumbles off. Uses almost no CPU",
+ "С любой темой. Падает над обоями, на виджетах наметает сугробы — наведи, и они осыплются. Когда стол закрыт окном или идёт игра — стоит и не тратит процессор": "Works with any theme. Falls over the wallpaper and piles up on the widgets; hover over one and its snow crumbles off. Stops and uses no CPU while a window covers the desktop or a game is running",
+ "С Новым годом!": "Happy New Year!",
+ "До Нового года": "Until New Year",
+ "Снег на рабочем столе": "Snow on the desktop",
+ "Падает над обоями, на виджетах — сугробы. Когда стол закрыт окном или идёт игра — стоит и не тратит процессор": "Falls over the wallpaper, with snowdrifts on the widgets. Stops and uses no CPU while a window covers the desktop or a game is running",
  "Сборка {}": "Build {}",
  "Запущено из исходников": "Running from source",
  "Windows, игры, стримы": "Windows, games, streams",
@@ -1150,5 +1160,6 @@
  "нагрузка": "busy",
  "норма": "normal",
  "нет сети": "offline",
- "Так выглядит на острове": "This is how it looks on the island"
+ "Так выглядит на острове": "This is how it looks on the island",
+ "Дальше: {}": "Up next: {}"
 }

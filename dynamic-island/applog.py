@@ -275,7 +275,10 @@ def setup(path, name, extra=""):
     if getattr(sys, "frozen", False) or "--tray" in sys.argv:
         line("аргументы: " + " ".join(sys.argv[1:]))
 
-    faulthandler.enable(_raw, all_threads=True)  # жёсткие вылеты — с traceback всех потоков
+    # жёсткие вылеты — traceback только упавшего потока. С all_threads=True faulthandler на Windows ловит и
+    # обработанные COM-ошибки (Qt повторяет чтение буфера обмена: 0x8001010d) и на ходу читает стеки
+    # работающих потоков — 10.12.2026 так сам уронил виджеты (access violation посреди дампа)
+    faulthandler.enable(_raw, all_threads=False)
     sys.excepthook = _hook
     threading.excepthook = _thread_hook
     sys.unraisablehook = _unraisable

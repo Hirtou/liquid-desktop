@@ -77,13 +77,18 @@ SKINS = {
     "xmas": dict(name=tr("Ёлка"), sub=tr("гирлянда по краю"), tint=("#0b3d22", 0.55), blur=4, haze=-10,
                  rim=("grad", "#ffd36b", "#d8323f", 0.85, 1.2), glow=None, accent="#e8384f", accent2="#ffc94d",
                  dark=True, lights=True),
+    # вторая новогодняя (10.12.2026): ледяное тёмно-синее стекло, кромка белый → голубой, холодная гирлянда
+    # (белые, голубые и сиреневые огоньки — как сосульки), со снегом по умолчанию (core.snow_on)
+    "frost": dict(name=tr("Мороз"), sub=tr("ледяное, холодная гирлянда"), tint=("grad", "#1f5590", "#0a1a38", 0.50),
+                  blur=5, haze=-20, rim=("grad", "#ffffff", "#7cc8ff", 0.9, 1.2), glow=None, accent="#4fb8ff",
+                  accent2="#c8ecff", dark=True, lights=("#eaf7ff", "#6cc2ff", "#ffffff", "#a99bff")),
     "auto": dict(name=tr("Авто"), sub=tr("цвет из обоев"), tint=("auto", 0.40), blur=3, haze=0,
                  rim=("auto", 0.8, 1.0), glow=None, accent="auto", accent2="auto", dark=None),
     # своя тема: цвета берутся из config["app"]["custom_skin"] (см. CUSTOM_DEFAULT, set_custom)
     "custom": dict(name=tr("Кастомная"), sub=tr("свои цвета и свечение"), tint=("custom",), blur=None, haze=None,
                    rim=("custom",), glow=None, accent="custom", accent2="custom", dark=True),
 }
-ORDER = ["liquid", "acrylic", "xmas", "night", "neon", "sunset", "sakura", "forest", "minimal", "auto", "custom"]
+ORDER = ["liquid", "acrylic", "xmas", "frost", "night", "neon", "sunset", "sakura", "forest", "minimal", "auto", "custom"]
 
 # Своя тема. Цвет — "#RRGGBBAA" (как в CSS). Градиент: вид (linear/radial), угол (как в CSS: 0 — снизу вверх,
 # 90 — слева направо) и точки [цвет, место 0..100].
@@ -785,12 +790,15 @@ def has_lights():
     return bool(current().get("lights"))
 
 
-def paint_lights(p, rect, radius, phase, spacing=30.0, size=1.0):
+def paint_lights(p, rect, radius, phase, spacing=30.0, size=1.0, palette=None):
     """Гирлянда по краю скруглённой карточки rect: огонёк каждые spacing точек, phase (0/1) — какие горят ярко
     (чётные или нечётные; погасшие — тусклые, как настоящая лампочка между вспышками). Ореол заходит за край
     на ~10·size точек."""
     from PySide6.QtCore import QPointF, Qt
     from PySide6.QtGui import QPainterPath, QRadialGradient
+    # у темы свои цвета огоньков (lights — список) или общие LIGHTS («Ёлка»: lights=True)
+    pal = palette if isinstance(palette, (tuple, list)) else current().get("lights")
+    pal = pal if isinstance(pal, (tuple, list)) else LIGHTS
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
     n = max(8, int(path.length() / spacing) // 2 * 2)  # чётное — чтобы по кругу чередование не сбивалось
@@ -798,7 +806,7 @@ def paint_lights(p, rect, radius, phase, spacing=30.0, size=1.0):
     p.setPen(Qt.NoPen)
     for i in range(n):
         at = path.pointAtPercent((i + 0.5) / n)
-        col = QColor(LIGHTS[i % len(LIGHTS)])
+        col = QColor(pal[i % len(pal)])
         on = (i + phase) % 2 == 0
         halo = QRadialGradient(at, 10 * size)
         c = QColor(col)
@@ -816,4 +824,166 @@ def paint_lights(p, rect, radius, phase, spacing=30.0, size=1.0):
         if on:  # белая точка-блик в середине горящей лампочки
             p.setBrush(QColor(255, 255, 255, 200))
             p.drawEllipse(at, 1.2 * size, 1.2 * size)
+    p.restore()
+
+
+def paint_snowcap(p, rect, radius, level=1.0):
+    """Сугроб на верхнем крае карточки rect («Ёлка» со снегом): неровная шапка снега, к углам сходит на нет,
+    снизу чуть свисает на стекло. Форма зависит только от ширины — у одинаковых виджетов одинаковая."""
+    import math
+    import random
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QLinearGradient, QPainterPath
+    rnd = random.Random(int(rect.width()))
+    x0, x1 = rect.left() + radius * 0.7, rect.right() - radius * 0.7
+    top = rect.top()
+    ph = [rnd.uniform(0, 6.283) for _ in range(3)]
+    fr = [rnd.uniform(0.018, 0.03), rnd.uniform(0.045, 0.07), rnd.uniform(0.11, 0.16)]
+
+    def height(x):
+        u = (x - x0) / max(1.0, x1 - x0)
+        edge = math.sin(math.pi * min(1.0, max(0.0, u))) ** 0.45  # к углам — на нет
+        wav = 1 + 0.35 * math.sin(x * fr[0] + ph[0]) + 0.2 * math.sin(x * fr[1] + ph[1]) + 0.1 * math.sin(x * fr[2] + ph[2])
+        return 9.0 * level * edge * wav
+
+    def hang(x):
+        u = (x - x0) / max(1.0, x1 - x0)
+        edge = math.sin(math.pi * min(1.0, max(0.0, u))) ** 0.8
+        return 2.2 * min(1.0, level * 1.5) * edge * (1 + 0.5 * math.sin(x * 0.09 + ph[2]))
+
+    n = max(16, int((x1 - x0) / 4))
+    xs = [x0 + (x1 - x0) * i / n for i in range(n + 1)]
+    path = QPainterPath(QPointF(x0, top))
+    for x in xs:
+        path.lineTo(QPointF(x, top - height(x)))
+    for x in reversed(xs):
+        path.lineTo(QPointF(x, top + hang(x)))
+    path.closeSubpath()
+    p.save()
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(0, 20, 40, 45))  # тень под снегом на стекле
+    p.drawPath(path.translated(0, 1.6))
+    g = QLinearGradient(0, top - 9, 0, top + 3)
+    g.setColorAt(0, QColor(255, 255, 255, 250))
+    g.setColorAt(1, QColor(214, 228, 244, 245))
+    p.setBrush(g)
+    p.drawPath(path)
+    # капли-комочки, свисающие с края
+    for _ in range(max(2, int((x1 - x0) / 90)) if level > 0.6 else 0):
+        x = rnd.uniform(x0 + 20, x1 - 20)
+        r = rnd.uniform(1.6, 2.6)
+        p.drawEllipse(QPointF(x, top + hang(x) + r * 0.6), r, r * 1.15)
+    p.restore()
+
+
+# ---------- полоска прогресса «комета» (плеер и остров) ----------
+# Пройденное светлеет к голове, у головы — вытянутое мягкое свечение. Нажали, чтобы перемотать, — комета
+# стягивается в круглую точку, её и тянут; отпустили — снова комета.
+
+class Morph:
+    """Плавный переход 0 (комета) <-> 1 (точка) за dur секунд; кто рисует, перерисовывает, пока moving()."""
+
+    def __init__(self, dur=0.2):
+        import time
+        self._time = time.monotonic
+        self.dur, self.v, self.target, self.at = dur, 0.0, 0.0, 0.0
+
+    def set(self, target):
+        target = float(target)
+        if target != self.target:
+            self.v, self.target, self.at = self.value(), target, self._time()
+
+    def value(self):
+        t = min(1.0, (self._time() - self.at) / self.dur)
+        t = 1 - (1 - t) ** 3  # быстро в начале, мягко в конце
+        return self.v + (self.target - self.v) * t
+
+    def moving(self):
+        return self._time() - self.at < self.dur
+
+
+_TAILS = {}
+
+
+def _comet_tail(tail, T, rgb, a, dpr=1.0):
+    """Картинка следа кометы (вершина справа), снята с плеера ColorOS (скрин 11.12.2026, полоска 12 px):
+    у головы света почти нет, пик в ~4 толщинах позади, дальше гаснет к ~32 толщинам; полуширина растёт
+    назад линейно (0.5T + 0.14·d) — клин. Считается один раз на размер, во float — без ступенек."""
+    key = (tail, T, rgb, a, round(dpr, 2))
+    img = _TAILS.get(key)
+    if img is not None:
+        return img
+    from PySide6.QtGui import QImage
+    reach = 0.5 * T + 0.14 * tail                                         # полуширина в конце хвоста
+    W, H = max(1, int(tail * dpr)), max(1, int(2 * (reach * 2.2 + T) * dpr))
+    d = (W - 1 - np.arange(W, dtype=np.float32)) / dpr                   # px позади головы
+    y = (np.arange(H, dtype=np.float32) - (H - 1) / 2) / dpr             # px от оси
+    half = 0.5 * T + 0.14 * d                                             # полуширина на полувысоте
+    across = np.exp(-0.693 * (y[:, None] / half[None, :]) ** 2)
+    along = 0.68 * (1 - np.exp(-d / (1.2 * T))) * np.exp(-np.maximum(0, d - 3.5 * T) / (9 * T))
+    along *= np.clip((tail - d) / (3 * T), 0, 1)                         # у края картинки — в ноль
+    alpha = np.clip(a * across * along[None, :], 0, 1)
+    c = QColor(rgb)
+    buf = np.empty((H, W, 4), np.uint8)                                  # BGRA, премультиплицированный
+    buf[..., 0] = np.round(alpha * c.blue()).astype(np.uint8)
+    buf[..., 1] = np.round(alpha * c.green()).astype(np.uint8)
+    buf[..., 2] = np.round(alpha * c.red()).astype(np.uint8)
+    buf[..., 3] = np.round(alpha * 255).astype(np.uint8)
+    img = QImage(buf.data, W, H, W * 4, QImage.Format_ARGB32_Premultiplied).copy()
+    img.setDevicePixelRatio(dpr)
+    if len(_TAILS) > 64:
+        _TAILS.clear()
+    _TAILS[key] = img
+    return img
+
+
+def paint_comet(p, bar, frac, fg, morph=0.0, glow=None):
+    """bar — QRectF полоски, frac — пройдено 0..1, fg — цвет текста, morph — 0 комета, 1 точка (тянут),
+    glow — цвет свечения (по умолчанию fg). Конец пройденного — тупой, круглый; за ним назад тянется
+    треугольный след света, как хвост кометы (перед головой света нет)."""
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import QLinearGradient, QPainterPath, QRadialGradient
+    m = max(0.0, min(1.0, morph))
+    h = bar.height()
+    rr = h / 2
+    frac = max(0.0, min(1.0, frac))
+    hx = bar.left() + rr + (bar.width() - h) * frac  # центр круглого конца
+    cy = bar.center().y()
+    p.save()
+    p.setPen(Qt.NoPen)
+    track = QColor(fg)
+    track.setAlphaF(0.18)
+    p.setBrush(track)
+    p.drawRoundedRect(bar, rr, rr)
+    # хвост света: клин позади головы — ярко у неё, расходится треугольником и гаснет влево
+    tail = min(32 * h, max(0.0, hx - bar.left()) + 2 * h)  # след ~32 толщины полоски (как на ColorOS)
+    a = 1.0 - m
+    if QColor(glow or fg).lightness() < 128:  # светлая тема: тёмный свет — как пятно, вдвое слабее
+        a *= 0.5
+    if tail > 4 and a > 0.01:
+        # след кометы — клин: вершина у головы, назад расходится треугольником и гаснет
+        img = _comet_tail(int(round(tail)), round(h, 1), QColor(glow or fg).rgb(), round(a, 2),
+                          p.device().devicePixelRatioF() if p.device() else 1.0)
+        tip = hx + rr
+        p.drawImage(QRectF(tip - tail, cy - img.height() / 2 / img.devicePixelRatio(), tail,
+                           img.height() / img.devicePixelRatio()), img)
+    # пройденное: сплошное, к голове чуть ярче, конец тупой
+    done = QRectF(bar.left(), bar.top(), hx + rr - bar.left(), h)
+    grad = QLinearGradient(done.topLeft(), done.topRight())
+    c0, c1 = QColor(fg), QColor(fg)
+    c0.setAlphaF(0.66 + 0.34 * m)
+    c1.setAlphaF(1.0)
+    cm = QColor(fg)
+    cm.setAlphaF(0.9 + 0.1 * m)
+    span = max(done.width(), 1)
+    grad.setColorAt(0, c0)  # сзади ровно (66%), на последних ~12 толщинах плавно до белого
+    grad.setColorAt(max(0.0, 1 - 12 * h / span), c0)
+    grad.setColorAt(max(0.0, 1 - 5 * h / span), cm)
+    grad.setColorAt(1, c1)
+    p.setBrush(grad)
+    p.drawRoundedRect(done, rr, rr)
+    # тянут: круглый конец раздувается в точку
+    if m > 0:
+        p.setBrush(fg)
+        p.drawEllipse(QPointF(hx, cy), rr + (6.5 - rr) * m, rr + (6.5 - rr) * m)
     p.restore()

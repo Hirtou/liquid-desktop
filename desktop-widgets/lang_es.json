@@ -68,6 +68,16 @@
  "Авто (по обоям)": "Auto (según el fondo)",
  "Акрил": "Acrílico",
  "Иней": "Escarcha",
+ "Мороз": "Escarcha",
+ "ледяное, холодная гирлянда": "helado, guirnalda fría",
+ "С любой темой. Падает над обоями (рисует видеокарта), на виджетах наметает сугробы — потащи виджет, и снег осыплется. В игре и под развёрнутым окном стоит": "Con cualquier tema. Cae sobre el fondo (la dibuja la tarjeta gráfica) y se acumula en los widgets; arrastra un widget y la nieve se cae. Se pausa en juegos y con ventanas maximizadas",
+ "Сугробы на виджетах": "Nieve sobre los widgets",
+ "С любой темой. Снег понемногу наметает на виджеты — наведи, и он осыплется. Процессор почти не тратит": "Con cualquier tema. La nieve se acumula poco a poco en los widgets; pasa el ratón y se cae. Casi no gasta CPU",
+ "С любой темой. Падает над обоями, на виджетах наметает сугробы — наведи, и они осыплются. Когда стол закрыт окном или идёт игра — стоит и не тратит процессор": "Con cualquier tema. Cae sobre el fondo y se acumula en los widgets; pasa el ratón y la nieve se cae. Se detiene y no gasta CPU cuando una ventana tapa el escritorio o hay un juego abierto",
+ "С Новым годом!": "¡Feliz Año Nuevo!",
+ "До Нового года": "Para Año Nuevo",
+ "Снег на рабочем столе": "Nieve en el escritorio",
+ "Падает над обоями, на виджетах — сугробы. Когда стол закрыт окном или идёт игра — стоит и не тратит процессор": "Cae sobre el fondo, con montoncitos de nieve en los widgets. Se detiene y no gasta CPU cuando una ventana tapa el escritorio o hay un juego abierto",
  "Сборка {}": "Compilación {}",
  "Запущено из исходников": "Ejecutando desde el código fuente",
  "Windows, игры, стримы": "Windows, juegos, streams",
@@ -1150,5 +1160,6 @@
  "нагрузка": "carga",
  "норма": "normal",
  "нет сети": "sin red",
- "Так выглядит на острове": "Así se ve en la isla"
+ "Так выглядит на острове": "Así se ve en la isla",
+ "Дальше: {}": "A continuación: {}"
 }

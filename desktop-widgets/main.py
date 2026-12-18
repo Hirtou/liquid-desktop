@@ -1843,7 +1843,7 @@ class Catalog(DesktopWidget):
         # разделы в виде галереи (08.12.2026): логика — прежние классы из sections.py, раскладка — page_*.py
         for name, sec in (("island", page_island.IslandPane(Switch, Segmented)),
                           ("weather", page_weather.WeatherPane(Switch, Segmented, PillButton)),
-                          ("themes", page_themes.ThemesPane(Segmented, PillButton)),
+                          ("themes", page_themes.ThemesPane(Segmented, PillButton, Switch)),
                           ("mods", self.make_mods_pane()),
                           ("settings", self.settings_page)):
             holder = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
@@ -3570,6 +3570,10 @@ def main():
             apply_cfg(cmd[4:])
         elif cmd.startswith("theme ") and cmd[6:] in ("auto", "dark", "light"):  # тема стекла всех виджетов (проверки)
             catalog.set_theme_all(cmd[6:])
+        elif cmd in ("snowfall on", "snowfall off"):  # проверки: падающий снег на паузу и обратно (замер нагрузки)
+            import snow
+            snow.paused = cmd.endswith("off")
+            snow.refresh()
         elif cmd in ("edit", "pin"):
             catalog.set_editing(cmd == "edit")
         elif cmd.startswith("section "):  # остров: «Настройки…» — открыть общее окно на его разделе
@@ -3621,6 +3625,11 @@ def main():
         print("игра на весь экран:",
               f"началась ({glass.foreground_class()})" if playing else "закончилась", flush=True)
     activity.on_game = on_game
+    try:  # снег на рабочем столе (тема «Ёлка»): сам решает, когда падать
+        import snow
+        snow.start()
+    except Exception as e:
+        applog.error("snow.start", e)
 
     # как обычное приложение: при запуске открывается окно; автозапуск с Windows — тихо, в трей
     if "--tray" not in sys.argv:

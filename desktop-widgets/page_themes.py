@@ -9,6 +9,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QConicalGradient, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+import applog
+import core
 import pagekit
 import sections
 import skins
@@ -88,9 +90,9 @@ def paint_glass(p, box, radius, sid, small=False, glow_size=50, light=False):
     p.drawPath(path)
     if s.get("lights"):  # гирлянда «Ёлки» — неподвижная
         if small:
-            skins.paint_lights(p, box, radius, 0, spacing=7.0, size=0.35)
+            skins.paint_lights(p, box, radius, 0, spacing=7.0, size=0.35, palette=s.get("lights"))
         else:
-            skins.paint_lights(p, box, radius, 0, spacing=22.0, size=0.8)
+            skins.paint_lights(p, box, radius, 0, spacing=22.0, size=0.8, palette=s.get("lights"))
     return QColor(acc), QColor(acc2)
 
 
@@ -267,7 +269,7 @@ class ThemesPane(sections.ThemesPage):
     """Темы: список — сцена — настройки. Контролы (ползунок свечения, редактор своей темы) создаёт старый
     ThemesPage, здесь они только переложены."""
 
-    def __init__(self, Segmented, PillButton):
+    def __init__(self, Segmented, PillButton, Switch=None):
         super().__init__(Segmented, PillButton)
         # старую раскладку разобрать: сетку карточек — убрать, ползунок свечения и редактор — забрать
         old = self.layout()
@@ -355,6 +357,17 @@ class ThemesPane(sections.ThemesPage):
         self.glow_note.setStyleSheet("font-size: 12px;")
         lay.addWidget(self.glow_note)
         self.pane.opts_lay.addWidget(self.glow_row)
+        # снег на рабочем столе и сугробы на виджетах — с любой темой
+        self.snow_card, lay = pagekit.options_card(tr("Снег"))
+        self.snow = Switch() if Switch else None
+        if self.snow is not None:
+            self.snow.set_quiet(core.snow_on())
+            self.snow.toggled.connect(self._snow)
+            lay.addWidget(pagekit.option_row(tr("Снег на рабочем столе"), self.snow,
+                                             tr("С любой темой. Падает над обоями (рисует видеокарта), на виджетах "
+                                                "наметает сугробы — потащи виджет, и снег осыплется. В игре и под "
+                                                "развёрнутым окном стоит")))
+        self.pane.opts_lay.addWidget(self.snow_card)
         card, lay = pagekit.options_card(tr("Кастомная тема"), skins.SKINS["custom"]["sub"])
         self.mini = CustomMini(self.editor)
         lay.addWidget(self.mini)
@@ -434,6 +447,16 @@ class ThemesPane(sections.ThemesPage):
         else:
             names = [skins.SKINS[k]["name"] for k in skins.ORDER if k != "custom" and skins.SKINS[k]["glow"]]
             self.glow_note.setText(tr("Есть у тем: {}").format(", ".join(names + [skins.SKINS["custom"]["name"]])))
+
+    def _snow(self, on):
+        config.section("app")["snow"] = bool(on)
+        config.save()
+        core.redraw_skin()
+        try:
+            import snow
+            snow.refresh()
+        except Exception as e:
+            applog.error("snow.refresh", e)
 
     def _glow_size(self, v):
         self.glow_size_val.setText(f"{v}%")
