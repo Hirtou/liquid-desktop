@@ -27,3 +27,5 @@ telegram.json
 claude_usage.json
 update_usage.py
 desktop-widgets/widgets/limits.py
+rust/src/widgets/limits.rs
+state.json

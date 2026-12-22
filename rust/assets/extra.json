@@ -1,0 +1,262 @@
+{
+ "Блокбаст": [
+  "Block Blast",
+  "Block Blast",
+  "Block Blast"
+ ],
+ "Головоломка: ставь фигуры и взрывай линии": [
+  "Puzzle: place pieces and blast lines",
+  "Головоломка: став фігури й підривай лінії",
+  "Puzle: coloca piezas y revienta líneas"
+ ],
+ "Закрепить": [
+  "Pin",
+  "Закріпити",
+  "Fijar"
+ ],
+ "Открепить": [
+  "Unpin",
+  "Відкріпити",
+  "Soltar"
+ ],
+ "Новая игра": [
+  "New game",
+  "Нова гра",
+  "Nueva partida"
+ ],
+ "Рекорд": [
+  "Best",
+  "Рекорд",
+  "Récord"
+ ],
+ "Комбо": [
+  "Combo",
+  "Комбо",
+  "Combo"
+ ],
+ "Отлично!": [
+  "Great!",
+  "Чудово!",
+  "¡Genial!"
+ ],
+ "Полная очистка!": [
+  "Board clear!",
+  "Повне очищення!",
+  "¡Tablero limpio!"
+ ],
+ "Вы проиграли!": [
+  "Game over!",
+  "Ви програли!",
+  "¡Fin del juego!"
+ ],
+ "Новый рекорд!": [
+  "New best!",
+  "Новий рекорд!",
+  "¡Nuevo récord!"
+ ],
+ "Новая игра сейчас начнётся…": [
+  "New game starting…",
+  "Нова гра зараз почнеться…",
+  "Empieza una nueva partida…"
+ ],
+ "Прыгающая птичка: 5 миров, препятствия, скины, звук и бонусы": [
+  "Flappy bird game: 5 worlds, obstacles, skins, sound and power-ups",
+  "Пташка, що стрибає: 5 світів, перешкоди, скіни, звук і бонуси",
+  "Pajarito que salta: 5 mundos, obstáculos, skins, sonido y poderes"
+ ],
+ "Моды сообщества написаны на Python — в этой версии работают только встроенные, их переписали вместе с программой.": [
+  "Community mods are written in Python; this version runs only the built-in ones, rewritten together with the app.",
+  "Моди спільноти написані на Python — у цій версії працюють лише вбудовані, їх переписали разом із програмою.",
+  "Los mods de la comunidad están en Python; esta versión solo ejecuta los integrados, reescritos junto con la app."
+ ],
+ "Встроен": [
+  "Built-in",
+  "Вбудований",
+  "Integrado"
+ ],
+ "Игры": [
+  "Games",
+  "Ігри",
+  "Juegos"
+ ],
+ "Отмена": [
+  "Cancel",
+  "Скасувати",
+  "Cancelar"
+ ],
+ "Сейчас с Windows запускается версия на Python": [
+  "The Python version currently starts with Windows",
+  "Зараз із Windows запускається версія на Python",
+  "Ahora se inicia con Windows la versión en Python"
+ ],
+ "Вкл — стекло виджетов обновляется вдвое чаще (60 раз в секунду вместо 30),\nпока двигаешь мышь, окна или идут живые обои: плавнее, но больше нагрузки.": [
+  "On — widget glass refreshes twice as often (60 times a second instead of 30)\nwhile you move the mouse or windows or live wallpaper is playing: smoother, but heavier.",
+  "Увімк. — скло віджетів оновлюється вдвічі частіше (60 разів на секунду замість 30),\nпоки рухаєш мишу, вікна або йдуть живі шпалери: плавніше, але більше навантаження.",
+  "Activado: el cristal se actualiza el doble (60 veces por segundo en vez de 30)\nmientras mueves el ratón, ventanas o hay fondo animado: más fluido, pero consume más."
+ ],
+ "Вдвое чаще: плавнее, но больше нагрузки": [
+  "Twice as often: smoother, but heavier",
+  "Вдвічі частіше: плавніше, але більше навантаження",
+  "El doble de frecuencia: más fluido, pero consume más"
+ ],
+ "Список свежий": [
+  "The list is up to date",
+  "Список свіжий",
+  "La lista está al día"
+ ],
+ "Вертикальный": [
+  "Portrait",
+  "Вертикальний",
+  "Vertical"
+ ],
+ "Альбомный": [
+  "Landscape",
+  "Альбомний",
+  "Horizontal"
+ ],
+ "Программы и ярлыки": [
+  "Apps and shortcuts",
+  "Програми та ярлики",
+  "Programas y accesos directos"
+ ],
+ "Картинки": [
+  "Images",
+  "Зображення",
+  "Imágenes"
+ ],
+ "слишком большой ответ": [
+  "response too large",
+  "завелика відповідь",
+  "respuesta demasiado grande"
+ ],
+ "оборвалось": [
+  "connection dropped",
+  "з'єднання обірвалося",
+  "se cortó la conexión"
+ ],
+ "непонятный ответ": [
+  "unexpected response",
+  "незрозуміла відповідь",
+  "respuesta inesperada"
+ ],
+ "пустой ответ": [
+  "empty response",
+  "порожня відповідь",
+  "respuesta vacía"
+ ],
+ "нет связи с LRCLIB": [
+  "no connection to LRCLIB",
+  "немає зв'язку з LRCLIB",
+  "sin conexión con LRCLIB"
+ ],
+ "Ключи API": [
+  "API keys",
+  "Ключі API",
+  "Claves API"
+ ],
+ "Spotify и погода": [
+  "Spotify and weather",
+  "Spotify і погода",
+  "Spotify y el tiempo"
+ ],
+ "Свои ключи для Spotify и сайтов погоды. Хранятся только на этом компьютере.": [
+  "Your own keys for Spotify and weather sites. Stored only on this computer.",
+  "Власні ключі для Spotify і сайтів погоди. Зберігаються лише на цьому комп'ютері.",
+  "Tus propias claves para Spotify y los sitios del tiempo. Se guardan solo en este equipo."
+ ],
+ "Лайки и «Дальше» в плеере. Создай приложение на сайте Spotify, вставь в него адрес возврата и скопируй оттуда Client ID (не Secret).": [
+  "Likes and “Up next” in the player. Create an app on the Spotify site, paste the redirect address into it and copy its Client ID (not the Secret).",
+  "Лайки й «Далі» у плеєрі. Створи застосунок на сайті Spotify, встав у нього адресу повернення і скопіюй звідти Client ID (не Secret).",
+  "Me gusta y «A continuación» en el reproductor. Crea una app en el sitio de Spotify, pega en ella la dirección de retorno y copia su Client ID (no el Secret)."
+ ],
+ "Погода от Яндекса. Ключ берётся в кабинете разработчика.": [
+  "Weather from Yandex. Get the key in the developer console.",
+  "Погода від Яндекса. Ключ береться в кабінеті розробника.",
+  "El tiempo de Yandex. La clave se obtiene en la consola de desarrollador."
+ ],
+ "Бесплатный ключ. Новый начинает работать не сразу, бывает до пары часов.": [
+  "The key is free. A new one may take up to a couple of hours to start working.",
+  "Безкоштовний ключ. Новий починає працювати не одразу, буває до кількох годин.",
+  "La clave es gratuita. Una nueva puede tardar hasta un par de horas en funcionar."
+ ],
+ "Client ID": [
+  "Client ID",
+  "Client ID",
+  "Client ID"
+ ],
+ "Ключ API": [
+  "API key",
+  "Ключ API",
+  "Clave API"
+ ],
+ "не сохранено": [
+  "not saved",
+  "не збережено",
+  "sin guardar"
+ ],
+ "вход выполнен": [
+  "signed in",
+  "вхід виконано",
+  "sesión iniciada"
+ ],
+ "ключа нет": [
+  "no key",
+  "ключа немає",
+  "sin clave"
+ ],
+ "Это не похоже на Client ID: в нём 32 знака, цифры и буквы от a до f.": [
+  "This doesn't look like a Client ID: it has 32 characters, digits and letters a to f.",
+  "Це не схоже на Client ID: у ньому 32 знаки, цифри й літери від a до f.",
+  "Esto no parece un Client ID: tiene 32 caracteres, dígitos y letras de la a a la f."
+ ],
+ "Это не похоже на ключ: ключ — одна строка без пробелов.": [
+  "This doesn't look like a key: a key is one line without spaces.",
+  "Це не схоже на ключ: ключ — один рядок без пробілів.",
+  "Esto no parece una clave: una clave es una sola línea sin espacios."
+ ],
+ "Сохранить": [
+  "Save",
+  "Зберегти",
+  "Guardar"
+ ],
+ "Войти в Spotify": [
+  "Sign in to Spotify",
+  "Увійти в Spotify",
+  "Iniciar sesión en Spotify"
+ ],
+ "Выйти из Spotify": [
+  "Sign out of Spotify",
+  "Вийти зі Spotify",
+  "Cerrar sesión de Spotify"
+ ],
+ "Убрать ключ": [
+  "Remove key",
+  "Прибрати ключ",
+  "Quitar clave"
+ ],
+ "Где взять": [
+  "Get a key",
+  "Де взяти",
+  "Obtener clave"
+ ],
+ "Скопировать адрес возврата": [
+  "Copy redirect address",
+  "Скопіювати адресу повернення",
+  "Copiar dirección de retorno"
+ ],
+ "Адрес скопирован": [
+  "Address copied",
+  "Адресу скопійовано",
+  "Dirección copiada"
+ ],
+ "Spotify не знает такого Client ID. Проверь, что скопирован именно Client ID, а не Client Secret: они похожи.": [
+  "Spotify doesn't know this Client ID. Check that you copied the Client ID, not the Client Secret: they look alike.",
+  "Spotify не знає такого Client ID. Перевір, що скопійовано саме Client ID, а не Client Secret: вони схожі.",
+  "Spotify no conoce este Client ID. Comprueba que copiaste el Client ID y no el Client Secret: se parecen."
+ ],
+ "Не получилось поставить лайк: {}": [
+  "Couldn't change the like: {}",
+  "Не вдалося поставити лайк: {}",
+  "No se pudo cambiar el me gusta: {}"
+ ]
+}

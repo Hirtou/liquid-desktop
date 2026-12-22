@@ -1,0 +1,96 @@
+//! Съёмка роликов: --film план.json. Настоящие виджеты и остров поверх видеофона (кадры BGRA со входа), готовые кадры — на выход.
+//! Только в сборке с --features film: демо-песня, демо-звук, ни одного окна на экране.
+use crate::{SHADOW, app::*, media, skins::Look, widgets};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::RECT;
+
+/// Положить картинку BGRA (с готовой прозрачностью) на кадр: левый верх (x, y), общая прозрачность a.
+fn put(dst: &mut [u8], w: i32, h: i32, src: &[u8], sw: i32, sh: i32, x: i32, y: i32, a: f32) {
+    let a = (a.clamp(0.0, 1.0) * 256.0) as u32;
+    if a == 0 { return; }
+    let (x0, x1) = (x.max(0), (x + sw).min(w));
+    if x1 <= x0 { return; }
+    for j in y.max(0)..(y + sh).min(h) {
+        let s = &src[(((j - y) * sw + x0 - x) * 4) as usize..(((j - y) * sw + x1 - x) * 4) as usize];
+        let d = &mut dst[((j * w + x0) * 4) as usize..((j * w + x1) * 4) as usize];
+        for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+            if s[3] == 0 && s[0] == 0 && s[1] == 0 && s[2] == 0 { continue; }
+            let q = 255 - (s[3] as u32 * a >> 8);
+            for i in 0..3 { d[i] = ((s[i] as u32 * a >> 8) + (d[i] as u32 * q + 127) / 255).min(255) as u8; }
+        }
+    }
+}
+pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(plan).expect("план")).expect("план");
+    let n = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.0);
+    let (w, h, fps, count, step) = (n(&v, "w") as i32, n(&v, "h") as i32, n(&v, "fps"), n(&v, "n") as usize, (n(&v, "bg_every") as usize).max(1));
+    app.st.read_only = true;
+    let m = &v["music"];
+    media::demo(media::State { title: m["title"].as_str().unwrap_or("").into(), artist: m["artist"].as_str().unwrap_or("").into(), app: "Spotify".into(), source: "", playing: true, position: n(m, "at"), duration: n(m, "len"), read: Instant::now(),
+        cover: crate::pic::file(m["cover"].as_str().unwrap_or(""), 600).map(std::sync::Arc::new), shuffle: false, repeat: 0, can_shuffle: true, can_repeat: true, can_seek: true });
+    let full = RECT { left: 0, top: 0, right: w, bottom: h };
+    let list = v["widgets"].as_array().cloned().unwrap_or_default();
+    let mut tex = vec![];
+    for q in &list {
+        let (key, k) = (q["key"].as_str().unwrap(), n(q, "k") as f32);
+        if let Some(s) = q["shape"].as_str() { app.st.set(key, "shape", s.into()); }
+        app.add(widgets::all().into_iter().find(|x| x.key() == key).unwrap_or_else(|| panic!("нет виджета {key}")), false)?;
+        let i = app.wins.len() - 1;
+        let e = &mut app.wins[i];
+        (e.scale, e.mon) = (k, full);
+        let px = |v: f32| ((v + 2.0 * SHADOW) * k).round() as u32;
+        app.g.resize(&mut e.s, px(e.size.0), px(e.size.1))?;
+        tex.push(app.g.tex(e.s.content.w, e.s.content.h)?);
+        e.w.seen(true);
+    }
+    // прогрев: картинки, погода и шрифты до первого кадра
+    let t = Instant::now();
+    while t.elapsed().as_secs_f64() < n(&v, "warm") { for e in &mut app.wins { e.w.tick(&mut app.st); e.w.woke(&mut app.st); e.draw(&app.g, &app.st, &app.look); } std::thread::sleep(Duration::from_millis(60)); }
+    media::rewind(n(m, "at"));
+    let skins: Vec<(usize, String)> = v["skins"].as_array().map(|a| a.iter().map(|s| (s[0].as_u64().unwrap() as usize, s[1].as_str().unwrap().to_string())).collect()).unwrap_or_default();
+    let mut isl = v["island"].is_object().then(|| crate::island::film::Reel::new(&v["island"])).transpose()?;
+    let (mut inp, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
+    let mut bg = vec![0u8; (w * h * 4) as usize];
+    let (start, mut late) = (Instant::now(), 0);
+    for f in 0..count {
+        if f % step == 0 { if inp.read_exact(&mut bg).is_err() { break; } }
+        for s in &skins { if s.0 == f { app.st.set("app", "skin", s.1.as_str().into()); app.look = Look::read(&app.st); for e in &mut app.wins { e.dirty = true; } if let Some(i) = &mut isl { i.skin(&s.1); } } }
+        let k = list.first().map(|q| n(q, "k") as f32).unwrap_or(1.0);
+        if f % step == 0 { app.g.feed(&bg, w as u32, h as u32, sigma(app.look.blur) * k)?; }
+        let mut frame = bg.clone();
+        for i in 0..app.wins.len() {
+            let q = &list[i]["pos"][f];
+            let e = &mut app.wins[i];
+            if e.w.woke(&mut app.st) { e.dirty = true; }
+            if Instant::now() >= e.due { if e.w.tick(&mut app.st) { e.dirty = true; } e.due = Instant::now() + e.w.every(&app.st); }
+            let a = q[2].as_f64().unwrap_or(0.0) as f32;
+            if a <= 0.0 { continue; }
+            let (tw, th) = (tex[i].w as i32, tex[i].h as i32);
+            e.pos = (q[0].as_f64().unwrap().round() as i32 - tw / 2, q[1].as_f64().unwrap().round() as i32 - th / 2);
+            App::judge(e, &app.g, &app.st, &app.look, true, (0, 0));
+            if e.dirty { e.draw(&app.g, &app.st, &app.look); }
+            app.g.render_to(&e.s, &mut e.params(&app.look, (0, 0)), &full, &tex[i]);
+        }
+        for i in 0..app.wins.len() {
+            let a = list[i]["pos"][f][2].as_f64().unwrap_or(0.0) as f32;
+            if a > 0.0 { let p = app.wins[i].pos; put(&mut frame, w, h, &app.g.read(&tex[i])?, tex[i].w as i32, tex[i].h as i32, p.0, p.1, a); }
+        }
+        if let Some(i) = &mut isl { if let Some((px, sw, sh, y)) = i.frame(f, &bg, w, h)? { put(&mut frame, w, h, &px, sw, sh, (w - sw) / 2, y, 1.0); } }
+        if out.write_all(&frame).is_err() { break; }
+        // часы виджетов настоящие, поэтому и кадры идут в настоящем времени
+        let due = start + Duration::from_secs_f64((f + 1) as f64 / fps);
+        if Instant::now() > due + Duration::from_millis(40) { late += 1; }
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    eprintln!("кадров {count}, опоздали {late}, заняло {:.1} с при {:.1}", start.elapsed().as_secs_f64(), count as f64 / fps);
+    Ok(())
+}
+/// Похоже на музыку: бочка два раза в секунду, середина дышит, верх искрит.
+pub fn bands(n: usize) -> Vec<f32> {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() % 1000.0;
+    (0..n).map(|i| { let x = i as f64 / n as f64;
+        let (beat, body) = ((-(t * 2.0 % 1.0) * 6.0).exp(), 0.35 + 0.25 * (x * 9.0 + t * 5.3).sin() * (x * 3.1 - t * 2.2).sin());
+        (body + beat * (-x * 4.0).exp() * 0.7 + 0.18 * (t * 13.0 + i as f64 * 7.7).sin().abs() * (0.4 + 0.6 * x)).clamp(0.02, 1.0) as f32 }).collect()
+}
