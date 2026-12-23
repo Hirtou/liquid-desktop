@@ -23,8 +23,15 @@ static NOW: Mutex<(u32, Option<Arc<State>>)> = Mutex::new((0, None));
 static TX: OnceLock<Mutex<mpsc::Sender<Cmd>>> = OnceLock::new();
 /// Ничего не играет, но поток уже отвечал.
 pub fn get() -> (u32, Option<Arc<State>>) { NOW.lock().unwrap().clone() }
-fn put(s: Option<State>) {
+/// Что просили кнопкой ▶/⏸ и когда. Плеер выполняет не сразу и ещё отвечает по-старому — без этого значок и волна дёргались туда-обратно.
+static ASKED: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+fn hold(asked: Option<(bool, Instant)>, old: Option<&State>, s: &mut State) {
+    let (Some((want, at)), Some(old)) = (asked, old) else { return };
+    if s.playing != want && at.elapsed() < Duration::from_millis(1800) && old.same_song(s) { (s.playing, s.position, s.read) = (want, old.now(), Instant::now()); }
+}
+pub(crate) fn put(mut s: Option<State>) {
     let mut n = NOW.lock().unwrap();
+    if let Some(s) = &mut s { hold(*ASKED.lock().unwrap(), n.1.as_deref(), s); }
     let same = match (&n.1, &s) {
         (None, None) => n.0 > 0,
         (Some(a), Some(b)) => a.same_song(b) && a.source == b.source && a.playing == b.playing && a.shuffle == b.shuffle && a.repeat == b.repeat && a.can_seek == b.can_seek && a.can_shuffle == b.can_shuffle && a.can_repeat == b.can_repeat
@@ -43,6 +50,7 @@ pub fn command(c: Cmd) {
         let pos = s.now();
         match c { Cmd::Play => { (s.position, s.read, s.playing) = (pos, Instant::now(), !s.playing); } Cmd::Seek(t) => (s.position, s.read) = (t, Instant::now()), Cmd::Shuffle(v) => s.shuffle = v, Cmd::Repeat(v) => s.repeat = v, _ => {} }
         let mut n = NOW.lock().unwrap();
+        *ASKED.lock().unwrap() = matches!(c, Cmd::Play).then(|| (s.playing, Instant::now()));
         n.1 = Some(Arc::new(s));
         n.0 += 1;
     }
@@ -220,3 +228,22 @@ pub fn open(source: &str, app: &str) {
     });
 }
 pub fn mmss(s: f64) -> String { let s = s.max(0.0) as i64; format!("{}:{:02}", s / 60, s % 60) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub fn song(playing: bool) -> State { State { title: "Песня".into(), artist: "Группа".into(), app: "Spotify".into(), source: "spotify", playing, position: 10.0, duration: 200.0, read: Instant::now(), cover: None, shuffle: false, repeat: 0, can_shuffle: true, can_repeat: true, can_seek: true } }
+    #[test]
+    fn pause_holds() {
+        let now = Instant::now();
+        let mut s = song(true);
+        hold(Some((false, now)), Some(&song(false)), &mut s);
+        assert!(!s.playing); // плеер ответил по-старому — пауза остаётся
+        let mut s = song(true);
+        hold(Some((false, now - Duration::from_secs(3))), Some(&song(false)), &mut s);
+        assert!(s.playing); // так и не выполнил — показать правду
+        let mut s = State { title: "Другая".into(), ..song(true) };
+        hold(Some((false, now)), Some(&song(false)), &mut s);
+        assert!(s.playing); // включилась другая песня
+    }
+}

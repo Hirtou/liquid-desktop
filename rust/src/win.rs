@@ -20,13 +20,15 @@ pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub static FRONT: AtomicBool = AtomicBool::new(false); // впереди сам рабочий стол (Win+D) — виджеты поверх него
 pub static FULL: AtomicBool = AtomicBool::new(false); // главный экран занят целиком (игра, видео)
 static LOWERING: AtomicBool = AtomicBool::new(false);
+/// Окно летящего снега: единственное, которое стоит не под виджетами, а над ними.
+pub static OVER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 thread_local! { static QUEUE: RefCell<VecDeque<(HWND, u32, usize, isize)>> = RefCell::default(); }
 /// Сообщения окон только складываются сюда: разбирает их главный цикл, когда ничего не занято.
 pub fn next_event() -> Option<(HWND, u32, usize, isize)> { QUEUE.with_borrow_mut(|q| q.pop_front()) }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        WM_WINDOWPOSCHANGING if GetWindowLongW(h, GWL_STYLE) as u32 & WS_CHILD.0 == 0 && !LOWERING.load(Relaxed) => {
+        WM_WINDOWPOSCHANGING if GetWindowLongW(h, GWL_STYLE) as u32 & WS_CHILD.0 == 0 && !LOWERING.load(Relaxed) && OVER.load(Relaxed) != h.0 as isize => {
             let p = &mut *(l.0 as *mut WINDOWPOS);
             if FRONT.load(Relaxed) {
                 p.hwndInsertAfter = HWND_TOPMOST;
@@ -79,6 +81,29 @@ pub fn create_over(x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
         let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE, w!("LiquidDesktopWidget"), w!("Liquid Desktop snow"), WS_POPUP, x, y, w, h, None, None, GetModuleHandleW(None)?, None)?;
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
         Ok(h)
+    }
+}
+
+/// Поставить окно сразу над самым верхним из wins, но под чужие окна.
+pub fn above(h: HWND, wins: &[HWND]) {
+    unsafe {
+        let (mut x, mut prev) = (GetTopWindow(None).ok(), None);
+        while let Some(w) = x { if wins.contains(&w) { break; } if w != h { prev = Some(w); } x = GetWindow(w, GW_HWNDNEXT).ok(); }
+        if x.is_none() || GetWindow(h, GW_HWNDNEXT).ok() == x { return; }
+        let top = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        let after = match prev { Some(w) if !top(w) => w, _ => if top(x.unwrap()) { HWND_TOPMOST } else { HWND_TOP } };
+        let _ = SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+/// Где сейчас панели задач (в автоскрытии почти целиком за краем).
+pub fn trays() -> Vec<RECT> {
+    unsafe {
+        let mut v = vec![];
+        let mut add = |h: HWND| { let mut r = RECT::default(); if IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() { v.push(r); } };
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) { add(h); }
+        let mut last = None;
+        while let Ok(h) = FindWindowExW(None, last.unwrap_or_default(), w!("Shell_SecondaryTrayWnd"), None) { if h.is_invalid() { break; } add(h); last = Some(h); }
+        v
     }
 }
 

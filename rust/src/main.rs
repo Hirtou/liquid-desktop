@@ -128,6 +128,51 @@ fn panes(app: &mut App, dir: &str) -> windows::core::Result<()> {
     }
     Ok(())
 }
+/// Снег без окон: --snow ПАПКА — взмах вверх под верхний виджет, бросок вбок и сдув снизу экрана; сколько снега где — в вывод.
+fn snowy(app: &mut App, dir: &str) -> windows::core::Result<()> {
+    app.st.read_only = true;
+    for w in widgets::all() { if app.st.flag(w.key(), "visible", false) { app.add(w, false)?; } }
+    let mut sky = snow::Sky::default();
+    let (x0, y0) = (app.mons.iter().map(|m| m.all.left).min().unwrap_or(0), app.mons.iter().map(|m| m.all.top).min().unwrap_or(0));
+    let at = |app: &App, k: &str| app.wins.iter().position(|w| w.w.key() == k).map(|i| { let c = app.wins[i].card(); [(c.left - x0) as f32, (c.top - y0) as f32, (c.right - x0) as f32, (c.bottom - y0) as f32] }).unwrap_or([400.0, 400.0, 740.0, 570.0]);
+    let (up, side, low) = (at(app, "ping"), at(app, "clipboard"), (app.mons[0].work.bottom - y0) as f32);
+    println!("взмах вверх: {up:?}, бросок: {side:?}");
+    // имя, сколько прожить, что делает мышь
+    for (n, secs, how) in [("0_rest", 20.0, 0), ("0_top", 0.4, 6), ("0_top_b", 0.1, 0), ("0_side", 0.4, 7), ("0_side_b", 0.1, 0), ("1_up", 0.10, 1), ("1_up_b", 0.10, 0), ("1_up_c", 0.3, 0), ("1_up_d", 3.0, 0), ("2_throw", 0.16, 2), ("2_throw_b", 0.15, 0), ("2_throw_c", 0.4, 0), ("2_throw_d", 4.0, 0), ("3_later", 25.0, 0), ("4_ground", 0.5, 3), ("4_ground_b", 0.35, 0), ("5_bar", 0.5, 4), ("6_nofall", 3.0, 5)] {
+        let t = Instant::now();
+        let (w, h, px, front) = sky.film(app, secs, snow::Parts { fall: how != 5, caps: true, ground: true, power: app.snow_power() / 100.0 }, how == 4, |t| match how {
+            1 => Some(((up[0] + up[2]) / 2.0 + 60.0 * t, up[1] + 60.0 - 1000.0 * t)),
+            6 => Some(((up[0] + up[2]) / 2.0, up[1] - 24.0 - 1500.0 * (0.2 - t).max(0.0))),
+            7 => Some((up[0] - 10.0 - 1500.0 * (0.2 - t).max(0.0), up[1] - 3.0)),
+            2 => Some((side[0] + 10.0 + 2000.0 * t, side[1] - 2.0 - 500.0 * t)),
+            3 => Some((300.0 + 1100.0 * t, low - 8.0 - 260.0 * t)), _ => None })?;
+        let (caps, air, floor) = sky.mass(&app.wins);
+        let of = |k: &str| app.wins.iter().position(|w| w.w.key() == k).map(|i| caps[i] as i32).unwrap_or(-1);
+        println!("{n:11} видно в воздухе {:.0} точек²", front.chunks_exact(4).map(|c| c[3] as f32 / 255.0).sum::<f32>());
+        println!("{n:11} отстаёт на {:.2} точки, перерисовок {} | {:.2} мс/такт | пинг {} буфер {} спектр {} | все виджеты {:.0} воздух {air:.0} низ {floor:.0} | вместе {:.0}", std::mem::take(&mut sky.lag), std::mem::take(&mut sky.redraws), t.elapsed().as_secs_f64() * 1000.0 / (secs * 60.0) as f64, of("ping"), of("clipboard"), of("visualizer"), caps.iter().sum::<f32>(), caps.iter().sum::<f32>() + air + floor);
+        let mut bg: Vec<[f32; 3]> = (0..w * h).map(|i| { let y = (i / w) as f32 / h as f32; [40.0 + 60.0 * y, 62.0 + 70.0 * y, 105.0 + 60.0 * y] }).collect();
+        let mut lay = |px: &[u8], pw: u32, at: (i32, i32)| for (i, c) in px.chunks_exact(4).enumerate() {
+            if c[3] == 0 { continue; }
+            let (x, y) = (i as i32 % pw as i32 + at.0, i as i32 / pw as i32 + at.1);
+            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 { continue; }
+            let b = &mut bg[(y as u32 * w + x as u32) as usize];
+            for k in 0..3 { b[k] = c[2 - k] as f32 + b[k] * (1.0 - c[3] as f32 / 255.0); }
+        };
+        lay(&px, w, (0, 0));
+        for v in &mut app.wins {
+            v.draw(&app.g, &app.st, &app.look);
+            let r = v.card();
+            let glass: Vec<u8> = [70, 45, 35, 170].repeat(((r.right - r.left) * (r.bottom - r.top)) as usize);
+            lay(&glass, (r.right - r.left) as u32, (r.left - x0, r.top - y0));
+            lay(&app.g.read(&v.s.content)?, v.s.content.w, (v.pos.0 - x0, v.pos.1 - y0));
+        }
+        lay(&front, w, (0, 0));
+        let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+        for b in bg { out.extend(b.map(|v| v.min(255.0) as u8)); }
+        std::fs::write(format!("{dir}/{n}.ppm"), out).unwrap();
+    }
+    Ok(())
+}
 /// Все виджеты во всех видах, без стекла, на ровном фоне: --shapes ПАПКА [ключи…] — для сверки с версией на Python.
 fn shapes(app: &mut App, dir: &str) -> windows::core::Result<()> {
     app.st.read_only = true;
@@ -243,6 +288,7 @@ fn main() -> windows::core::Result<()> {
         #[cfg(feature = "film")]
         if let Some(p) = arg("--film") { return film::run(&mut app, &p); }
         if let Some(d) = arg("--panes") { return panes(&mut app, &d); }
+        if let Some(d) = arg("--snow") { return snowy(&mut app, &d); }
         if let Some(d) = arg("--shapes") { return shapes(&mut app, &d); }
         if shot.is_some() || bench.is_some() { return offline(&mut app, shot, bench); }
         let _one = CreateMutexW(None, false, windows::core::w!("LiquidDesktopRust"))?;

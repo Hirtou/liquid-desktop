@@ -4,7 +4,7 @@ mod agents;
 mod draw;
 #[cfg(feature = "film")]
 pub mod film;
-mod glass;
+pub mod glass;
 mod hangup;
 mod sense;
 mod test;
@@ -251,7 +251,7 @@ pub struct Isl {
     pub st: Store, set: Set, words: Arc<Words>, sense_words: Arc<Mutex<Arc<Words>>>, stamps: (Option<SystemTime>, Option<SystemTime>), checked: Option<Instant>,
     g: Gpu, s: Surface, hwnd: HWND, mon: Mon, shown: bool, look: Look, acrylic: bool, theme: String, shots: bool, look_key: String, dark: bool, auto_dark: bool, k: f64, blue: Col,
     w: Spring, h: Spring, bub: Spring, bub2: Spring, wbub: Spring, alpha: Spring, glow: Spring,
-    want: [bool; 3], bub_w: f32, bub2_w: f32, swap: Option<(Instant, R, &'static str)>, ripples: Vec<(Option<(f32, f32)>, Instant, Col)>,
+    want: [bool; 3], bub_w: f32, bub2_w: f32, swap: Option<(Instant, R, &'static str)>, ripples: Vec<(Option<(f32, f32)>, Instant, Col)>, waved: Option<Instant>,
     view: Option<View>, old: Option<View>, fade: f32, items: Vec<(&'static str, &'static str)>, third: Option<&'static str>, pinned: Option<&'static str>,
     peek: Option<(&'static str, Instant)>, mini: Option<Instant>, hover: bool, call_hidden: bool, enter: Option<Instant>, leave: Option<Instant>,
     music: Option<media::State>, music_no: u32, song: Option<(String, String)>, cover: Option<Rc<Img>>, color: Option<Col>, comet: comet::Morph,
@@ -280,7 +280,7 @@ impl Isl {
         let mut i = Isl {
             st, set, words: words.clone(), sense_words: Arc::new(Mutex::new(words)), stamps: (None, None), checked: None, g, s, hwnd: HWND::default(), mon, shown: false, look, acrylic: true, theme: "dark".into(), shots: false, look_key: String::new(),
             dark: true, auto_dark: true, k: 1.0, blue: rgb(0x4c8dff), w: sp(H, 300.0, 0.84), h: sp(H, 240.0, 0.86), bub: sp(0.0, 220.0, 0.72), bub2: sp(0.0, 220.0, 0.72), wbub: sp(0.0, 220.0, 0.72), alpha: sp(0.0, 200.0, 1.0), glow: sp(0.0, 120.0, 1.0),
-            want: [false; 3], bub_w: H, bub2_w: H, swap: None, ripples: vec![], view: None, old: None, fade: 1.0, items: vec![], third: None, pinned: None, peek: None, mini: None, hover: false, call_hidden: false, enter: None, leave: None,
+            want: [false; 3], bub_w: H, bub2_w: H, swap: None, ripples: vec![], waved: None, view: None, old: None, fade: 1.0, items: vec![], third: None, pinned: None, peek: None, mini: None, hover: false, call_hidden: false, enter: None, leave: None,
             music: None, music_no: 0, song: None, cover: None, color: None, comet: Default::default(), agents: Default::default(), agent: Default::default(), agent_was: ("", ""), done_seen: None, paused_at: None, focus_was: "", focus_paused: None, ready_until: 0.0,
             toast: None, audio: Default::default(), vol: None, audio_at: now, caps: false, started: now, layout_was: (0, 0), alert_at: None, alert_key: String::new(), wx: None, wx_data: None, wx_at: None, wx_stamp: None, sense: Default::default(), now: Default::default(), levels: (0.0, 0.0), last_call: None, call_was: false, hanging: None,
             ny: ("", 0.0), ny_was: "", shot_key: None, snap: None, clip: Default::default(), clip_sig: None, buttons: vec![], bars: vec![], small: [None; 3], drag: None, swipe: None, through: None, shape_key: [-1; 8], shape: Shape::default(),
@@ -442,9 +442,9 @@ impl Isl {
             if new || other || self.music.is_none() { self.cover = n.cover.as_ref().map(|p| Rc::new(Img::new((**p).clone()))); if new || n.cover.is_some() { self.color = n.cover.as_ref().map(|p| p.accent()); } }
             if new {
                 self.song = Some(song);
-                if had && n.playing { self.mini = Some(Instant::now() + Duration::from_millis(3500)); let c = self.color.unwrap_or(self.fg()); self.ripple(None, c); }
+                if had && n.playing { self.mini = Some(Instant::now() + Duration::from_millis(3500)); self.wave(); }
             }
-            if self.music.as_ref().is_some_and(|m| m.playing != n.playing) && self.view.is_some_and(|v| v.kind == "music") { let c = self.color.unwrap_or(self.fg()); self.ripple(None, c); }
+            if self.music.as_ref().is_some_and(|m| m.playing != n.playing) && self.view.is_some_and(|v| v.kind == "music") { self.wave(); }
         }
         self.music = s;
         self.dirty = true;
@@ -719,6 +719,13 @@ impl Isl {
             if want { if ok && s.to != 1.0 { (s.k, s.z, s.to) = (220.0, 0.72, 1.0); } } else if s.to != 0.0 { (s.k, s.z, s.to) = (900.0, 1.0, 0.0); }
         }
     }
+    /// Волна от плеера: одна на событие. Нажали кнопку на острове — волна уже была, вторая ни к чему.
+    fn wave(&mut self) {
+        if self.waved.is_some_and(|t| t.elapsed() < Duration::from_millis(2500)) { return; }
+        self.waved = Some(Instant::now());
+        let c = self.color.unwrap_or(self.fg());
+        self.ripple(None, c);
+    }
     fn ripple(&mut self, at: Option<(f32, f32)>, c: Col) {
         self.ripples.push((at, Instant::now(), c));
         self.go();
@@ -825,6 +832,7 @@ impl Isl {
         let c = self.kind_color(v.kind);
         if let Some(&(n, q)) = self.buttons.iter().find(|b| b.1.has(m)) {
             if self.bars.iter().any(|b| b.0 == n) { self.drag = Some((n, 0.0)); unsafe { SetCapture(self.hwnd); } return self.drag_to(m); }
+            if matches!(n, "play" | "prev" | "next") { self.waved = Some(Instant::now()); }
             self.ripple(Some((q.cx(), q.cy())), c);
             return self.press(n);
         }
@@ -1122,5 +1130,25 @@ mod tests {
         let mut top = 0.0f32;
         for _ in 0..200 { s.step(1.0 / 60.0); top = top.max(s.x); }
         assert!(s.still() && top > 100.0 && top < 103.0);
+    }
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+    fn song(playing: bool) -> media::State { media::State { title: "Песня".into(), artist: "Группа".into(), app: "Spotify".into(), source: "spotify", playing, position: 10.0, duration: 200.0, read: Instant::now(), cover: None, shuffle: false, repeat: 0, can_shuffle: true, can_repeat: true, can_seek: true } }
+    #[test]
+    fn one_wave_per_press() {
+        let mut i = Isl::new(true).unwrap();
+        i.view = Some(view("music", 1));
+        media::put(Some(song(true)));
+        i.on_media();
+        i.ripples.clear();
+        i.waved = Some(Instant::now()); // нажали ⏸ на острове: волна от кнопки
+        for p in [false, true, false] { media::put(Some(song(p))); i.on_media(); }
+        assert_eq!(i.ripples.len(), 0);
+        i.waved = None; // паузу поставили в самом плеере
+        for p in [true, false, true] { media::put(Some(song(p))); i.on_media(); }
+        assert_eq!(i.ripples.len(), 1);
     }
 }

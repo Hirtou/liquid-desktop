@@ -17,7 +17,7 @@ impl Small {
     fn max(&self) -> f32 { self.px.iter().flatten().fold(0.0, |a, b| a.max(*b)) }
 }
 /// Нарисовать что-то в память и забрать точки.
-fn dib(w: i32, h: i32, f: impl FnOnce(HDC) -> bool) -> Option<Pic> {
+pub fn dib(w: i32, h: i32, f: impl FnOnce(HDC) -> bool) -> Option<Pic> {
     if w <= 0 || h <= 0 { return None; }
     unsafe {
         let s = GetDC(None);

@@ -115,7 +115,7 @@ Your settings are saved next to the program (`config.json` in each folder and `s
 - Windows only. The GPU widget reads NVIDIA cards from the driver, AMD Radeon and Intel through Windows itself
   (temperature shows up when the driver reports it; integrated graphics often does not).
 - Community mods written in Python don't run in the Rust version; Jelly, Block Blast and Flappy Bird are built in.
-- 0.5.5 was checked on Windows 11; on Windows 10 a yellow frame around the desktop is possible — tell us if you see it.
+- Checked on Windows 11. If you see a yellow line at the edge of the screen in 0.5.6 or newer, tell us.
 - The island is shown on the main monitor only.
 - The island hides itself from screen capture to see what's under the glass; for screenshots
   it shows up automatically on PrtSc / Win+Shift+S.
@@ -211,7 +211,7 @@ Windows 10 или 11 и [Rust](https://rustup.rs): `cd rust`, потом `cargo 
 - Только Windows. Виджет «Видеокарта»: NVIDIA — напрямую из драйвера, AMD Radeon и Intel — средствами самой Windows
   (температура есть, когда её отдаёт драйвер; у встроенной графики её часто нет).
 - Моды сообщества на Python в версии на Rust не работают; Желе, Блокбаст и Flappy Bird встроены.
-- 0.5.5 проверена на Windows 11; на Windows 10 возможна жёлтая рамка вокруг рабочего стола — увидишь, напиши нам.
+- Проверено на Windows 11. Если в 0.5.6 или новее видна жёлтая полоса у края экрана, напиши нам.
 - Остров показывается только на главном мониторе.
 - Остров прячется от захвата экрана, чтобы видеть, что под стеклом; на скриншотах он появляется
   сам при PrtSc / Win+Shift+S.

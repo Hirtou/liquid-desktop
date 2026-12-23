@@ -16,6 +16,9 @@ use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex};
+use std::time::{Duration, Instant};
+
 const HLSL: &str = include_str!("glass.hlsl");
 pub const SMALL: u32 = 4;
 
@@ -47,6 +50,59 @@ pub struct Tex {
     pub h: u32,
 }
 
+/// Запасной снимок стола: просим его окно нарисовать себя. Медленнее, зато Windows не обводит экран жёлтой рамкой.
+struct Slow { hwnd: isize, got: Arc<Mutex<Option<crate::paint::Pic>>>, stop: Arc<AtomicBool>, asked: Arc<Mutex<Instant>>, origin: (i32, i32), size: (i32, i32), at: Instant }
+impl Drop for Slow { fn drop(&mut self) { self.stop.store(true, Relaxed); } }
+impl Slow {
+    fn new() -> Option<Slow> {
+        let h = crate::win::desktop()?;
+        let r = crate::win::rect(h);
+        let (size, hwnd) = ((r.right - r.left, r.bottom - r.top), h.0 as isize);
+        let (got, stop) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+        let asked = Arc::new(Mutex::new(Instant::now()));
+        let (g, s, a) = (got.clone(), stop.clone(), asked.clone());
+        std::thread::spawn(move || {
+            let (mut was, mut same) = (0u64, 0u32);
+            while !s.load(Relaxed) {
+                // игра или всё закрыто окнами — кадры никому не нужны
+                if a.lock().unwrap().elapsed().as_secs() >= 2 { std::thread::sleep(Duration::from_millis(100)); continue; }
+                let t = Instant::now();
+                let p = crate::island::glass::dib(size.0, size.1, |d| unsafe { windows::Win32::Storage::Xps::PrintWindow(HWND(hwnd as *mut _), d, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)).as_bool() });
+                if let Some(p) = p {
+                    // каждая 61-я точка: сменилась ли картинка
+                    let n = p.px.chunks_exact(4).step_by(61).fold(1469598103934665603u64, |h, c| (h ^ u32::from_le_bytes([c[0], c[1], c[2], 0]) as u64).wrapping_mul(1099511628211));
+                    if n == was { same = same.saturating_add(1); } else { (was, same) = (n, 0); *g.lock().unwrap() = Some(p); }
+                }
+                // обои живые — чаще, стоят на месте — раз в секунду; и не больше трети одного ядра
+                let rest = if same > 12 { 1000 } else { 80 };
+                std::thread::sleep(Duration::from_millis(rest).max(t.elapsed() * 2));
+            }
+        });
+        Some(Slow { hwnd, got, stop, asked, origin: (r.left, r.top), size, at: Instant::now() })
+    }
+}
+/// Запретили ли программам убирать рамку захвата (Параметры — Конфиденциальность). Windows при этом отвечает «готово», а рамку рисует.
+fn border_denied() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    const P: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\graphicsCaptureWithoutBorder";
+    [(HKEY_LOCAL_MACHINE, P.to_string()), (HKEY_CURRENT_USER, P.to_string()), (HKEY_CURRENT_USER, format!("{P}\\NonPackaged"))].iter().any(|(r, p)| crate::sys::reg_text(*r, p, "Value").is_some_and(|v| v.eq_ignore_ascii_case("deny")))
+}
+/// Жёлтая ли полоска точек (BGRA): рамка захвата — сплошной оранжево-жёлтый.
+fn yellow(px: &[u8]) -> bool {
+    let n = px.chunks_exact(4).filter(|c| { let (b, g, r) = (c[0] as i32, c[1] as i32, c[2] as i32); r > 200 && (120..=225).contains(&g) && b < 90 && r - g > 15 && g - b > 60 }).count();
+    n * 10 >= px.len() / 4 * 9
+}
+/// Обведён ли стол рамкой захвата: хотя бы с одной стороны самый край жёлтый, а чуть глубже — уже нет.
+fn bordered(mons: &[RECT]) -> bool {
+    let mut n = [false; 4];
+    for m in mons {
+        let (w, h) = (m.right - m.left, m.bottom - m.top);
+        let strip = |x, y, w, h| crate::win::grab(RECT { left: x, top: y, right: x + w, bottom: y + h }).is_some_and(|p| yellow(&p.px));
+        let line = |side: usize, k: i32| match side { 0 => strip(m.left + w / 8, m.top + k, w / 2, 1), 1 => strip(m.left + k, m.top + h / 8, 1, h / 2), 2 => strip(m.right - 1 - k, m.top + h / 8, 1, h / 2), _ => strip(m.left + w / 8, m.bottom - 1 - k, w / 2, 1) };
+        for (i, v) in n.iter_mut().enumerate() { *v |= (0..4).any(|k| line(i, k)) && !line(i, 12); }
+    }
+    n.contains(&true)
+}
 struct Capture {
     hwnd: HWND,
     pool: Direct3D11CaptureFramePool,
@@ -79,6 +135,9 @@ pub struct Gpu {
     small: Option<[Tex; 2]>, // [0] — готовое размытие
     raw: Option<Tex>,        // уменьшенный стол до размытия (для смены силы размытия без нового кадра)
     cap: Option<Capture>,
+    slow: Option<Slow>,
+    framed: bool,      // рамку захвата не убрать — снимаем стол по-старому
+    looks: (u32, Option<Instant>), // сколько раз искали рамку и когда искать снова
     tried: Option<std::time::Instant>,
     pub frames: u64,
     pub full: Option<Tex>, // полный кадр стола — только для снимка в файл
@@ -94,11 +153,17 @@ pub struct Surface {
     flat: Option<(Tex, ID3D11Texture2D, ID3D11ShaderResourceView)>, // желе: ровная картинка окна и сетка сдвигов
 }
 
-impl Surface { pub fn free(&mut self) { self.flat = None; self._tree = None; self.rtv = None; self.swap = None; } }
+impl Surface {
+    /// Куда рисовать мимо Direct2D: сразу в окно, без окна — в картинку.
+    pub fn target(&self) -> &ID3D11RenderTargetView { self.rtv.as_ref().unwrap_or(&self.content.rtv) }
+    pub fn flip(&self) -> Result<()> { if let Some(s) = &self.swap { unsafe { s.Present(0, DXGI_PRESENT(0)).ok()?; } } Ok(()) }
+    pub fn free(&mut self) { self.flat = None; self._tree = None; self.rtv = None; self.swap = None; }
+}
 
-unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> { compile_src(HLSL, entry, target) }
+pub unsafe fn compile_src(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     let (mut code, mut err) = (None, None);
-    let r = D3DCompile(HLSL.as_ptr() as _, HLSL.len(), None, None, None, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut code, Some(&mut err));
+    let r = D3DCompile(src.as_ptr() as _, src.len(), None, None, None, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut code, Some(&mut err));
     if r.is_err() {
         if let Some(e) = err {
             eprintln!("{}", String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())));
@@ -107,7 +172,7 @@ unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     r?;
     Ok(code.unwrap())
 }
-unsafe fn bytes(b: &ID3DBlob) -> &[u8] {
+pub unsafe fn bytes(b: &ID3DBlob) -> &[u8] {
     std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())
 }
 
@@ -136,7 +201,7 @@ impl Gpu {
             ctx.PSSetSamplers(0, Some(&[sam.clone()]));
             Ok(Gpu { dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, dcomp: DCompositionCreateDevice(&dd)?, dev, ctx, d2, d2p, d2f,
                      vs: vs.unwrap(), down: down.unwrap(), blur: blur.unwrap(), glass: glass.unwrap(), warp: warp.unwrap(), cb: cb.unwrap(), sam: sam.unwrap(),
-                     small: None, raw: None, cap: None, tried: None, frames: 0, full: None, keep: false })
+                     small: None, raw: None, cap: None, slow: None, framed: std::env::var_os("LIQUID_SLOW").is_some(), looks: (0, None), tried: None, frames: 0, full: None, keep: false })
         }
     }
 
@@ -182,8 +247,16 @@ impl Gpu {
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
             let session = pool.CreateCaptureSession(&item)?;
             let _ = session.SetIsCursorCaptureEnabled(false);
-            let _ = session.SetIsBorderRequired(false);
+            let test = std::env::var_os("LIQUID_BORDER").is_some(); // проверка: нарочно с рамкой
+            if session.SetIsBorderRequired(test).is_err() || border_denied() {
+                crate::log::line("стол: рамку захвата не убрать — снимаю запасным способом");
+                self.framed = true;
+                let _ = session.Close();
+                let _ = pool.Close();
+                return Ok(());
+            }
             session.StartCapture()?;
+            self.looks = (0, Some(Instant::now() + Duration::from_millis(1500)));
             let mut r = RECT::default();
             GetWindowRect(hwnd, &mut r)?;
             self.cap = Some(Capture { hwnd, pool, session, origin: (r.left, r.top), size: (size.Width, size.Height) });
@@ -192,10 +265,20 @@ impl Gpu {
     }
 
     /// Где левый верх снимка на экране.
-    pub fn origin(&self) -> (i32, i32) { self.cap.as_ref().map(|c| c.origin).unwrap_or_default() }
+    pub fn origin(&self) -> (i32, i32) { self.cap.as_ref().map(|c| c.origin).or(self.slow.as_ref().map(|c| c.origin)).unwrap_or_default() }
 
     /// Свежий кадр рабочего стола -> размытая копия. true — картинка новая. mons — мониторы (экранные координаты).
     pub fn desktop(&mut self, mons: &[RECT], sigma: f32, again: bool) -> bool {
+        if self.framed { return self.desktop_slow(mons, sigma, again); }
+        // рамка всё-таки нарисовалась? Смотрим на край экрана несколько раз после запуска
+        if let (n, Some(t)) = self.looks { if Instant::now() >= t && self.cap.is_some() {
+            self.looks = (n + 1, (n < 4).then(|| Instant::now() + Duration::from_secs([2, 5, 15, 60][n as usize % 4])));
+            if bordered(mons) {
+                crate::log::line("стол: Windows рисует жёлтую рамку захвата — снимаю запасным способом");
+                (self.framed, self.cap) = (true, None);
+                return self.desktop_slow(mons, sigma, again);
+            }
+        } }
         unsafe {
             if let Some(c) = &self.cap {
                 let mut r = RECT::default();
@@ -207,7 +290,7 @@ impl Gpu {
                 self.tried = Some(std::time::Instant::now());
                 if let Err(e) = self.start_capture() { eprintln!("захват стола: {e}"); return false; }
             }
-            let cap = self.cap.as_ref().unwrap();
+            let Some(cap) = self.cap.as_ref() else { return false }; // рамку не убрать: дальше запасным способом
             let (o, mut last) = (cap.origin, None);
             while let Ok(f) = cap.pool.TryGetNextFrame() {
                 if let Some(old) = last.replace(f) { let _ = Direct3D11CaptureFrame::Close(&old); }
@@ -221,6 +304,32 @@ impl Gpu {
             if (fresh || again) && self.raw.is_some() { self.blur(mons, o, sigma); return true; }
             false
         }
+    }
+    fn desktop_slow(&mut self, mons: &[RECT], sigma: f32, again: bool) -> bool {
+        if let Some(c) = &self.slow {
+            let r = crate::win::rect(HWND(c.hwnd as *mut _));
+            if ((r.left, r.top), (r.right - r.left, r.bottom - r.top)) != (c.origin, c.size) && c.at.elapsed().as_secs() >= 2 { self.slow = None; }
+        }
+        if self.slow.is_none() { self.slow = Slow::new(); }
+        let Some(c) = &self.slow else { return false };
+        *c.asked.lock().unwrap() = Instant::now();
+        let (o, pic) = (c.origin, c.got.lock().unwrap().take());
+        let fresh = pic.is_some();
+        unsafe {
+            if let Some(p) = pic {
+                let r = self.upload(&p).and_then(|t| self.shrink_tex(&t, mons, o));
+                if let Err(e) = r { eprintln!("кадр стола: {e}"); }
+                self.frames += 1;
+            }
+            if (fresh || again) && self.raw.is_some() { self.blur(mons, o, sigma); return true; }
+        }
+        false
+    }
+    unsafe fn upload(&self, p: &crate::paint::Pic) -> Result<ID3D11Texture2D> {
+        let d = D3D11_TEXTURE2D_DESC { Width: p.w, Height: p.h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+        let mut t = None;
+        self.dev.CreateTexture2D(&d, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: p.px.as_ptr() as _, SysMemPitch: p.w * 4, SysMemSlicePitch: 0 }), Some(&mut t))?;
+        t.ok_or_else(|| Error::from(E_FAIL))
     }
     unsafe fn shrink(&mut self, f: &Direct3D11CaptureFrame, mons: &[RECT], o: (i32, i32)) -> Result<()> {
         let t: ID3D11Texture2D = f.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
@@ -495,4 +604,49 @@ impl Probe {
 }
 fn mon(m: &RECT, o: (i32, i32)) -> [f32; 4] {
     [(m.left - o.0) as f32, (m.top - o.1) as f32, (m.right - o.0) as f32, (m.bottom - o.1) as f32]
+}
+#[cfg(test)]
+mod border_test {
+    use super::*;
+    #[test]
+    fn sees_yellow() {
+        let row = |c: [u8; 4]| c.repeat(200);
+        assert!(yellow(&row([0, 185, 255, 255])) && yellow(&row([20, 170, 240, 255])));
+        for c in [[30, 20, 230, 255], [255, 255, 255, 255], [0, 0, 0, 255], [60, 200, 90, 255], [200, 120, 40, 255]] { assert!(!yellow(&row(c)), "{c:?}"); }
+    }
+    /// Живьём, руками: запасной снимок сам засыпает, когда кадры не просят, и просыпается обратно.
+    #[test]
+    #[ignore]
+    fn sleeps() {
+        let c = Slow::new().unwrap();
+        let mut n = [0; 3];
+        for (i, n) in n.iter_mut().enumerate() {
+            let t = Instant::now();
+            while t.elapsed().as_millis() < 4500 {
+                if i != 1 { *c.asked.lock().unwrap() = Instant::now(); }
+                // во второй части первые секунды он ещё досыпает
+                if c.got.lock().unwrap().take().is_some() && (i != 1 || t.elapsed().as_millis() > 2600) { *n += 1; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        println!("кадров: просят {}, не просят {}, снова просят {}", n[0], n[1], n[2]);
+        assert!(n[0] > 0 && n[1] == 0);
+    }
+    /// Живьём, руками: LIQUID_BORDER=1 — рамка на пару секунд, должна уйти сама; LIQUID_SLOW=1 — сразу запасной способ.
+    #[test]
+    #[ignore]
+    fn live() {
+        use windows::Win32::{System::Threading::*, UI::HiDpi::*};
+        unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED); }
+        let cpu = || { let (mut a, mut b, mut k, mut u) = Default::default(); unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).unwrap() }; let f = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 1e7; f(k) + f(u) };
+        let mut g = Gpu::new().unwrap();
+        let mons: Vec<RECT> = crate::win::monitors().iter().map(|m| { let r = m.all; RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom } }).collect();
+        let t = Instant::now();
+        let (mut c, mut f, mut s) = (cpu(), 0, 0);
+        while t.elapsed().as_secs_f32() < 9.0 {
+            g.desktop(&mons, 12.0, false);
+            std::thread::sleep(Duration::from_millis(33));
+            if t.elapsed().as_secs() / 3 > s { s = t.elapsed().as_secs() / 3; println!("{} c: рамка видна {}, запасной {}, кадров/с {:.1}, процессор {:.0}% ядра", s * 3, bordered(&mons), g.framed, (g.frames - f) as f32 / 3.0, (cpu() - c) / 3.0 * 100.0); c = cpu(); f = g.frames; }
+        }
+    }
 }

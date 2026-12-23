@@ -18,7 +18,7 @@ fn put(st: &mut Store, v: &[(String, bool)]) {
     st.save();
 }
 fn cols(t: &Todo, st: &Store) -> u32 { match shape(t, st).as_str() { "wide" => 3, "xwide" => 4, _ => 2 } }
-fn line(s: &str, w: f32) -> Line { layout(s, Font::Ui, 14.0, w - 36.0 - 30.0, true, false) }
+fn line(s: &str, w: f32) -> Line { layout_own(s, Font::Ui, 14.0, w - 36.0 - 30.0, true, false) }
 impl Widget for Todo {
     fn key(&self) -> &'static str { K }
     fn title(&self) -> &'static str { "Дела" }

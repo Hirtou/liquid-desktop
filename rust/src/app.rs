@@ -25,6 +25,7 @@ pub struct Win {
     pub scale: f32,
     pub mon: RECT,
     pub due: Instant,
+    pub nudged: bool, // мышь сдвинулась: блик перерисовать, но не чаще экрана
     pub dirty: bool,  // поменялись подписи
     pub stale: bool,  // поменялось что-то кроме подписей (место, свет за курсором)
     pub covered: bool,
@@ -58,13 +59,13 @@ impl Win {
         p
     }
     pub fn draw(&mut self, g: &Gpu, st: &Store, look: &Look) {
-        let (dark, size, k, cap) = (self.dark, self.size, self.scale, self.snow.level);
+        let (dark, size, k, cap) = (self.dark, self.size, self.scale, &self.snow);
         let w = &mut self.w;
         let _ = g.draw(&self.s, |d| {
             let p = paint::Paint::new(d, &g.d2f, dark, look, size, SHADOW, k);
             w.paint(&p, st);
             if let Some(l) = look.skin.lights { snow::lights(&p, p.card, 26.0, &l); }
-            if cap > 0.0 { snow::cap(&p, p.card, 26.0, cap); }
+            snow::cap(&p, p.card, cap);
         });
         self.dirty = false;
     }
@@ -104,7 +105,7 @@ pub struct App {
     pub snow: snow::Sky,
     pub game: bool,
     spawned: i32,
-    phase: u32,
+    phase: u32, lit: usize, shine: Instant,
     pub upd: crate::update::Update,
     pub started: Instant,
     pub style_no: u32, // растёт с каждой сменой вида: по нему превью знают, что устарели
@@ -125,7 +126,7 @@ impl App {
         let look = Look::read(&st);
         let now = Instant::now();
         Ok(App { look, st, g: Gpu::new()?, mons: win::monitors(), wins: vec![], hidden: vec![], hub: HWND::default(), panes: vec![], grab: None, drag: None, swipe: None, reblur: false, tip: None, quit: false,
-            clock: (now, now), snow: Default::default(), game: false, spawned: 0, phase: 0, upd: Default::default(), started: now, style_no: 0, menu_open: false, menu: None })
+            clock: (now, now), snow: Default::default(), game: false, spawned: 0, phase: 0, lit: usize::MAX, shine: now, upd: Default::default(), started: now, style_no: 0, menu_open: false, menu: None })
     }
     /// Тёмные ли свои окна: тема каталога, «Авто» — как приложения Windows.
     pub fn dark_windows(&self) -> bool {
@@ -155,7 +156,7 @@ impl App {
         let hwnd = if windowed { let h = win::create(w.title(), pos.0, pos.1, px(size.0), px(size.1))?; if w.takes_files() { win::accept_files(h); } Some(h) } else { None };
         let s = self.g.surface(hwnd, px(size.0) as u32, px(size.1) as u32)?;
         let dark = self.look.dark(&self.st.str(k, "theme", "auto")).unwrap_or(true);
-        self.wins.push(Win { w, hwnd, s, pos, size, scale, mon: m.all, due: Instant::now(), dirty: true, stale: true, covered: false, hover: None, born: windowed.then(Instant::now), blink: None, dark, fix: 0.0, probe: None, jelly: Default::default(), mesh: None, bent: false, snow: Default::default() });
+        self.wins.push(Win { w, hwnd, s, pos, size, scale, mon: m.all, due: Instant::now(), dirty: true, nudged: false, stale: true, covered: false, hover: None, born: windowed.then(Instant::now), blink: None, dark, fix: 0.0, probe: None, jelly: Default::default(), mesh: None, bent: false, snow: Default::default() });
         if windowed { let i = self.wins.len() - 1; self.keep_on_screen(i, true); }
         Ok(())
     }
@@ -309,7 +310,7 @@ impl App {
                     unsafe { let _ = TrackMouseEvent(&mut t); }
                 }
                 self.wins[i].hover = Some(at);
-                self.wins[i].stale = true;
+                self.wins[i].nudged = true;
                 if self.wins[i].w.hover(Some(at)) { self.wins[i].dirty = true; }
                 if self.grab == Some(i) { self.wins[i].w.grab(at, &mut self.st, false); self.touched(i); }
                 self.dragging();
@@ -429,7 +430,7 @@ impl App {
         let was = self.wins[i].pos;
         self.move_to(i, pos);
         if self.st.flag("app", "jelly", true) { let k = self.jelly_kind(); let w = &mut self.wins[i]; w.jelly.moved(k, (pos.0 - was.0) as f32, (pos.1 - was.1) as f32, w.scale); }
-        let snow = self.snow_on();
+        let snow = self.snow_parts().caps;
         snow::shed(&mut self.wins[i], &mut self.snow, snow);
     }
     /// Желе: кому тянуться к мыши, кому успокаиваться.
@@ -604,9 +605,15 @@ impl App {
 
     // ---------- такт ----------
     pub fn snow_on(&self) -> bool { self.st.flag("app", "snow", matches!(self.look.skin.id, "xmas" | "frost")) }
+    /// Снегопад, сугробы на виджетах, снег внизу. Пока не трогали — всё как у главного.
+    pub fn snow_parts(&self) -> snow::Parts { let on = self.snow_on(); snow::Parts { fall: on, caps: self.st.flag("app", "snow_caps", on), ground: self.st.flag("app", "snow_ground", on), power: self.snow_power() / 100.0 } }
+    /// Сила снегопада, %.
+    pub fn snow_power(&self) -> f32 { (self.st.num("app", "snow_power").unwrap_or(100.0) as f32).clamp(snow::POWER.0, snow::POWER.1) }
     /// Один такт рисования. glass — пора взять свежий кадр стола.
     pub fn frame(&mut self, glass: bool) {
         let now = Instant::now();
+        let calm = now - self.shine >= Duration::from_millis(12);
+        if calm && self.wins.iter().any(|w| w.nudged) { self.shine = now; }
         for w in &mut self.wins {
             if now >= w.due && ((!w.covered && !self.game) || w.w.always()) {
                 w.dirty |= w.w.tick(&mut self.st);
@@ -615,8 +622,12 @@ impl App {
             if w.born.is_some_and(|b| b.elapsed().as_millis() > 300) { w.born = None; w.stale = true; }
             if w.blink.is_some_and(|b| b.elapsed().as_millis() > 1200) { w.blink = None; }
             if w.born.is_some() || w.blink.is_some() { w.stale = true; }
+            if w.nudged && calm { w.nudged = false; w.stale = true; }
         }
-        if self.look.skin.lights.is_some() { let p = snow::phase(); if p != self.phase { self.phase = p; for w in &mut self.wins { w.dirty = true; } } }
+        if self.look.skin.lights.is_some() { let p = snow::phase(); if p != self.phase { self.phase = p; self.lit = 0; } }
+        // гирлянда загорается волной, по три виджета за кадр: все разом — рывок
+        for w in self.wins.iter_mut().skip(self.lit).take(3) { w.dirty = true; }
+        self.lit = self.lit.saturating_add(3);
         let mut fresh = false;
         if glass || self.reblur {
             fresh = self.g.desktop(&self.mon_rects(), sigma(self.look.blur), self.reblur);
@@ -676,7 +687,7 @@ impl App {
             win::tray_text(self.hub, &self.st.tr(if game { "Виджеты — игровой режим: всё на паузе" } else { "Виджеты" }));
             for w in &mut self.wins { w.w.seen(!game && !w.covered); w.due = Instant::now(); }
         }
-        let on = self.snow_on();
+        let on = self.snow_parts();
         let mut sky = std::mem::take(&mut self.snow);
         sky.check(self, on);
         self.snow = sky;
@@ -734,6 +745,7 @@ impl App {
         for w in &self.wins { if let Some(d) = w.jelly.due() { next = next.min(now + d); } }
         for w in &self.wins { if (!w.covered && !self.game) || w.w.always() { next = next.min(w.due); } if w.born.is_some() || w.blink.is_some() { next = next.min(now + Duration::from_millis(8)); } }
         for p in &self.panes { if let Some(d) = p.due() { next = next.min(d); } if p.kind == Kind::Popup { next = next.min(now + Duration::from_millis(30)); } }
+        if self.wins.iter().any(|w| w.nudged) { next = next.min(self.shine + Duration::from_millis(12)); }
         if let Some(d) = self.snow.due() { next = next.min(d); }
         if let Some(t) = &self.tip { if t.2.is_none() { next = next.min(t.1 + Duration::from_millis(600)); } }
         next.saturating_duration_since(now).as_micros().div_ceil(1000) as u32
@@ -747,10 +759,10 @@ impl App {
         let g = now >= self.clock.0 && !self.game;
         if g { self.clock.0 += step; if now > self.clock.0 { self.clock.0 = now + step; } } // копим срок, а не «от сейчас»: иначе 30 кадров превращаются в 21
         self.jellies();
-        self.frame(g);
         let mut sky = std::mem::take(&mut self.snow);
-        sky.step(&self.g);
+        sky.step(&self.g, &mut self.wins);
         self.snow = sky;
+        self.frame(g);
         self.draw_panes();
         self.tips();
         self.commands();

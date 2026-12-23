@@ -155,10 +155,31 @@ impl ThemesPage {
                 note(p, q.x, q.y + 30.0, q.w, &app.st.tr("Меньше — тонкий ореол у самой кромки, больше — широкое яркое свечение"))
             });
             y = options(u, p, id("snow"), x, y, w, &app.st.tr("Снег"), "", |u, q| {
-                let (s, y) = u.row(p, q, &app.st.tr("Снег на рабочем столе"), &app.st.tr("С любой темой. Падает над обоями (рисует видеокарта), на виджетах наметает сугробы — потащи виджет, и снег осыплется. В игре и под развёрнутым окном стоит"), "", 52.0, 30.0);
-                let on = app.snow_on();
-                if u.switch(p, id("snow-s"), s.x, s.y, on, true) { app.st.set("app", "snow", (!on).into()); app.st.save(); app.restyle(); }
-                y
+                let on = app.snow_parts();
+                let mut y = q.y;
+                let v = [("snow", on.fall, "Идёт снег", "Летит по ветру над обоями"), ("snow_caps", on.caps, "Сугробы на виджетах", "Махни мышью — и снег сметёт, потащи виджет — осыплется"), ("snow_ground", on.ground, "Снег внизу экрана", "Уходит, когда выезжает панель задач")];
+                for (n, (key, is, name, about)) in v.iter().enumerate() {
+                    let (s, end) = u.row(p, r(q.x, y, q.w, q.h), &app.st.tr(name), &app.st.tr(about), "", 52.0, 30.0);
+                    if u.switch(p, idn("snow-s", n), s.x, s.y, *is, true) {
+                        for (m, (k, was, ..)) in v.iter().enumerate() { app.st.set("app", k, (if m == n { !was } else { *was }).into()); }
+                        let _ = key;
+                        app.st.save();
+                        app.restyle();
+                    }
+                    y = end;
+                }
+                if v.iter().any(|v| v.1) {
+                    let was = app.snow_power();
+                    p.text(r(q.x, y, q.w - 50.0, 20.0), &app.st.tr("Сила снегопада"), p.fg, TEXT, Font::Ui, Al::Left);
+                    let (n, done) = u.slider(p, id("snow-pow"), r(q.x, y + 24.0, q.w, 20.0), was, crate::snow::POWER.0, crate::snow::POWER.1);
+                    // у обычной силы ползунок чуть прилипает
+                    let n = n.map(|n| if u.down && (n - 100.0).abs() < 6.0 { 100.0 } else { n });
+                    if let Some(n) = n { app.st.set("app", "snow_power", (n as i64).into()); }
+                    if done || (n.is_some() && !u.down) { app.st.save(); }
+                    p.text(r(q.right() - 50.0, y, 50.0, 20.0), &format!("{}%", n.unwrap_or(was) as i64), p.dim, TEXT, Font::Ui, Al::Right);
+                    y = note(p, q.x, y + 52.0, q.w, &app.st.tr("Больше снега — быстрее растут сугробы")) + 6.0;
+                }
+                note(p, q.x, y, q.w, &app.st.tr("С любой темой. В игре и под развёрнутым окном снег стоит"))
             });
             options(u, p, id("custom"), x, y, w, &app.st.tr("Кастомная тема"), &app.st.tr(SKINS[11].sub), |u, q| {
                 let mw = (q.w - 24.0).min(250.0);

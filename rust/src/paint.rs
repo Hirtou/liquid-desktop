@@ -48,6 +48,9 @@ pub enum Al { Left, Center, Right }
 
 thread_local! {
     static DW: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+    static LINES: RefCell<(HashMap<u64, Line>, HashMap<u64, Line>)> = RefCell::default();
+    static STOPS: RefCell<(u64, HashMap<u64, ID2D1GradientStopCollection>)> = RefCell::default();
+    static STYLES: RefCell<HashMap<(bool, Option<[u32; 2]>), ID2D1StrokeStyle>> = RefCell::default();
     static FORMATS: RefCell<HashMap<(Font, u32), IDWriteTextFormat>> = RefCell::default();
 }
 fn format(f: Font, px: f32) -> IDWriteTextFormat {
@@ -66,8 +69,24 @@ fn format(f: Font, px: f32) -> IDWriteTextFormat {
     }).clone())
 }
 /// Готовая строка: ширина и высота известны до рисования.
+#[derive(Clone)]
 pub struct Line { lay: IDWriteTextLayout, pub w: f32, pub h: f32 }
+/// Разметка текста дорогая, а окна рисуются 60 раз в секунду с теми же словами — готовые строки помним.
 pub fn layout(s: &str, f: Font, px: f32, width: f32, wrap: bool, elide: bool) -> Line {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (s, f, px.to_bits(), width.to_bits(), wrap, elide).hash(&mut h);
+    let k = h.finish();
+    LINES.with_borrow_mut(|(new, old)| {
+        if let Some(l) = new.get(&k) { return l.clone(); }
+        let l = old.remove(&k).unwrap_or_else(|| layout_own(s, f, px, width, wrap, elide));
+        if new.len() >= 1200 { *old = std::mem::take(new); } // давно не нужные уходят вместе со старой половиной
+        new.insert(k, l.clone());
+        l
+    })
+}
+/// То же, но своя: её можно менять (зачеркнуть).
+pub fn layout_own(s: &str, f: Font, px: f32, width: f32, wrap: bool, elide: bool) -> Line {
     unsafe {
         let u: Vec<u16> = s.encode_utf16().collect();
         let lay = DW.with(|d| {
@@ -113,19 +132,32 @@ impl<'a> Paint<'a> {
     fn brush(&self, c: Col) -> ID2D1SolidColorBrush {
         unsafe { self.d.CreateSolidColorBrush(&D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] }, None).unwrap() }
     }
+    /// Цвета перехода — текстура на видеокарте; одинаковые не создаём заново.
+    fn stops(&self, stops: &[(f32, Col)]) -> ID2D1GradientStopCollection {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (p, c) in stops { p.to_bits().hash(&mut h); for v in c { v.to_bits().hash(&mut h); } }
+        let (k, age) = (h.finish(), AGE.load(std::sync::atomic::Ordering::Relaxed) as u64);
+        STOPS.with_borrow_mut(|(was, m)| {
+            if *was != age || m.len() > 600 { m.clear(); *was = age; }
+            m.entry(k).or_insert_with(|| unsafe {
+                let st: Vec<_> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] } }).collect();
+                self.d.cast::<ID2D1RenderTarget>().unwrap().CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).unwrap()
+            }).clone()
+        })
+    }
     fn grad(&self, a: (f32, f32), b: (f32, f32), stops: &[(f32, Col)]) -> ID2D1LinearGradientBrush {
         unsafe {
-            let st: Vec<_> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] } }).collect();
-            let col = self.d.cast::<ID2D1RenderTarget>().unwrap().CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).unwrap();
+            let col = self.stops(stops);
             self.d.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(a), endPoint: pt(b) }, None, &col).unwrap()
         }
     }
     fn style(&self, round: bool, dash: Option<[f32; 2]>) -> ID2D1StrokeStyle {
         let cap = if round { D2D1_CAP_STYLE_ROUND } else { D2D1_CAP_STYLE_FLAT };
-        unsafe {
+        STYLES.with_borrow_mut(|m| m.entry((round, dash.map(|d| d.map(f32::to_bits)))).or_insert_with(|| unsafe {
             self.f.cast::<ID2D1Factory>().unwrap().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: cap, endCap: cap, dashCap: cap, lineJoin: D2D1_LINE_JOIN_ROUND,
                 miterLimit: 10.0, dashStyle: if dash.is_some() { D2D1_DASH_STYLE_CUSTOM } else { D2D1_DASH_STYLE_SOLID }, dashOffset: 0.0 }, dash.as_ref().map(|d| &d[..])).unwrap()
-        }
+        }).clone())
     }
 
     // ---------- фигуры ----------
@@ -322,6 +354,7 @@ impl<'a> Paint<'a> {
     }
     /// Обрезать по фигуре; mask — ещё и растворить градиентом (сверху вниз по stops).
     pub fn clip(&self, g: Option<&ID2D1Geometry>, bounds: R, opacity: f32, mask: Option<&[(f32, Col)]>, f: impl FnOnce()) {
+        if g.is_none() && mask.is_none() && opacity >= 1.0 { return self.crop(bounds, f); }
         unsafe {
             let brush = mask.map(|m| self.grad((0.0, bounds.y), (0.0, bounds.bottom()), m).cast::<ID2D1Brush>().unwrap());
             let mut l = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds.d(), geometricMask: std::mem::ManuallyDrop::new(g.cloned()), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -340,8 +373,7 @@ impl<'a> Paint<'a> {
     pub fn clip_round(&self, q: R, rad: f32, f: impl FnOnce()) { self.clip(Some(&self.slab(q, rad)), q, 1.0, None, f) }
     pub fn radial_brush(&self, at: (f32, f32), size: f32, stops: &[(f32, Col)]) -> ID2D1RadialGradientBrush {
         unsafe {
-            let st: Vec<_> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] } }).collect();
-            let col = self.d.cast::<ID2D1RenderTarget>().unwrap().CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).unwrap();
+            let col = self.stops(stops);
             self.d.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: pt(at), gradientOriginOffset: pt((0.0, 0.0)), radiusX: size, radiusY: size }, None, &col).unwrap()
         }
     }
@@ -378,6 +410,7 @@ impl<'a> Paint<'a> {
         let l = layout(s, f, px, q.w, true, false);
         unsafe { let _ = l.lay.SetTextAlignment(match al { Al::Left => DWRITE_TEXT_ALIGNMENT_LEADING, Al::Center => DWRITE_TEXT_ALIGNMENT_CENTER, Al::Right => DWRITE_TEXT_ALIGNMENT_TRAILING }); }
         self.put(&l, q.x, if middle { q.y + (q.h - l.h) / 2.0 } else { q.y }, c);
+        if al != Al::Left { unsafe { let _ = l.lay.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); } } // строка общая
         l.h
     }
 
