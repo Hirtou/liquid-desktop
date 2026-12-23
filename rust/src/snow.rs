@@ -767,6 +767,17 @@ impl Sky {
     }
     /// Сколько где снега: на виджетах, в воздухе, внизу (проверка).
     pub fn mass(&self, wins: &[Win]) -> (Vec<f32>, f32, f32) { (wins.iter().map(|w| w.snow.h.iter().sum::<f32>() * CELL).collect(), self.loose.iter().map(|b| b.sum).sum(), self.ground.iter().map(|q| q.h.iter().sum::<f32>() * 6.0).sum()) }
+    /// Для роликов: один кадр ролика (steps тактов по 1/60 с), отдать слои за виджетами и перед ними.
+    #[cfg(feature = "film")]
+    pub fn reel(&mut self, app: &mut App, steps: usize, on: Parts, mouse: impl Fn(f32) -> Option<(f32, f32)>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        (self.on, self.live) = (on, true);
+        self.build(app, false);
+        if !on.caps { for w in &mut app.wins { if w.snow.clear() { w.dirty = true; } } }
+        for i in 0..steps { self.live(1.0 / 60.0, mouse((i + 1) as f32 / steps as f32), &mut app.wins); }
+        self.show(&app.g, &[]);
+        let back = app.g.read(&self.win.as_ref().ok_or(windows::core::Error::from(E_FAIL))?.1.content)?;
+        Ok((back, match &self.front { Some((_, f)) if self.over_shown => Some(app.g.read(&f.content)?), _ => None }))
+    }
     /// Без окна: прожить secs секунд с нарисованной мышью и отдать два слоя BGRA — за виджетами и перед ними (проверка --snow).
     pub fn film(&mut self, app: &mut App, secs: f32, on: Parts, bar: bool, mouse: impl Fn(f32) -> Option<(f32, f32)>) -> Result<(u32, u32, Vec<u8>, Vec<u8>)> {
         (self.on, self.live) = (on, true);

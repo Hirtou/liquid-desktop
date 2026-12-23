@@ -50,7 +50,7 @@ thread_local! {
     static DW: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
     static LINES: RefCell<(HashMap<u64, Line>, HashMap<u64, Line>)> = RefCell::default();
     static STOPS: RefCell<(u64, HashMap<u64, ID2D1GradientStopCollection>)> = RefCell::default();
-    static STYLES: RefCell<HashMap<(bool, Option<[u32; 2]>), ID2D1StrokeStyle>> = RefCell::default();
+    static STYLES: RefCell<HashMap<(usize, bool, Option<[u32; 2]>), ID2D1StrokeStyle>> = RefCell::default();
     static FORMATS: RefCell<HashMap<(Font, u32), IDWriteTextFormat>> = RefCell::default();
 }
 fn format(f: Font, px: f32) -> IDWriteTextFormat {
@@ -136,6 +136,7 @@ impl<'a> Paint<'a> {
     fn stops(&self, stops: &[(f32, Col)]) -> ID2D1GradientStopCollection {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.f.as_raw() as usize).hash(&mut h);
         for (p, c) in stops { p.to_bits().hash(&mut h); for v in c { v.to_bits().hash(&mut h); } }
         let (k, age) = (h.finish(), AGE.load(std::sync::atomic::Ordering::Relaxed) as u64);
         STOPS.with_borrow_mut(|(was, m)| {
@@ -154,7 +155,8 @@ impl<'a> Paint<'a> {
     }
     fn style(&self, round: bool, dash: Option<[f32; 2]>) -> ID2D1StrokeStyle {
         let cap = if round { D2D1_CAP_STYLE_ROUND } else { D2D1_CAP_STYLE_FLAT };
-        STYLES.with_borrow_mut(|m| m.entry((round, dash.map(|d| d.map(f32::to_bits)))).or_insert_with(|| unsafe {
+        // кисть годится только своей фабрике: драйвер перезапустился — фабрика новая
+        STYLES.with_borrow_mut(|m| m.entry((self.f.as_raw() as usize, round, dash.map(|d| d.map(f32::to_bits)))).or_insert_with(|| unsafe {
             self.f.cast::<ID2D1Factory>().unwrap().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: cap, endCap: cap, dashCap: cap, lineJoin: D2D1_LINE_JOIN_ROUND,
                 miterLimit: 10.0, dashStyle: if dash.is_some() { D2D1_DASH_STYLE_CUSTOM } else { D2D1_DASH_STYLE_SOLID }, dashOffset: 0.0 }, dash.as_ref().map(|d| &d[..])).unwrap()
         }).clone())
@@ -549,3 +551,24 @@ impl Pic {
     }
 }
 fn pt(p: (f32, f32)) -> D2D_POINT_2F { D2D_POINT_2F { x: p.0, y: p.1 } }
+#[cfg(test)]
+mod cache_test {
+    use super::*;
+    /// Драйвер видеокарты перезапустился: кисти и переходы от старой не годятся новой.
+    #[test]
+    fn survives_new_gpu() {
+        let st = crate::skins::Look::of(&crate::config::Store::load(), "xmas");
+        for n in 0..2 {
+            let g = crate::gpu::Gpu::new().unwrap();
+            let s = g.surface(None, 200, 100).unwrap();
+            let r1 = g.draw(&s, |d| {
+                let p = Paint::new(d, &g.d2f, true, &st, (200.0, 100.0), 0.0, 1.0);
+                let a = p.arc(r(20.0, 20.0, 60.0, 60.0), 0.0, 240.0);
+                p.stroke(&a, [1.0; 4], 6.0);
+                p.stroke_grad(&a, (0.0, 0.0), (100.0, 0.0), &[(0.0, [1.0; 4]), (1.0, [1.0, 0.0, 0.0, 1.0])], 4.0);
+                p.shade(r(100.0, 10.0, 80.0, 80.0), 8.0, (100.0, 0.0), (180.0, 0.0), &[(0.0, [1.0; 4]), (1.0, [1.0, 0.0, 0.0, 1.0])]);
+            });
+            assert!(r1.is_ok(), "видеокарта {n}: {r1:?}");
+        }
+    }
+}

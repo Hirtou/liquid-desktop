@@ -123,6 +123,19 @@ fn panes(app: &mut App, dir: &str) -> windows::core::Result<()> {
             for c in px.chunks_exact(4) { out.extend([c[2], c[1], c[0]]); }
             std::fs::write(format!("{dir}/{}.ppm", n.replace(':', "_")), out).unwrap();
         }
+        // для ролика: ползунок «Сила снегопада» по шагам и щелчок «Сугробы на виджетах»
+        #[cfg(feature = "film")]
+        if std::env::var_os("FILM_POW").is_some() {
+            let save = |p: &mut pane::Pane, app: &mut App, n: String| if let Some((w, h, px)) = p.pixels(app) { let mut out = format!("P6 {w} {h} 255\n").into_bytes(); for c in px.chunks_exact(4) { out.extend([c[2], c[1], c[0]]); } std::fs::write(format!("{dir}/{n}.ppm"), out).unwrap(); };
+            for k in (20..=300).step_by(4) { app.st.set("app", "snow_power", (k as i64).into()); for _ in 0..3 { p.paint(app); } save(&mut p, app, format!("pow_{k:03}")); }
+            for (on, name) in [(false, "off"), (true, "on")] {
+                app.st.set("app", "snow_caps", on.into());
+                let t = Instant::now();
+                for i in 0..16 { p.paint(app); save(&mut p, app, format!("{name}_{i:02}")); while t.elapsed().as_millis() < (i + 1) * 25 { std::thread::sleep(Duration::from_millis(1)); } }
+                for _ in 0..8 { p.paint(app); std::thread::sleep(Duration::from_millis(30)); }
+                save(&mut p, app, format!("{name}_99"));
+            }
+        }
         println!("{n}: {:.1} мс на кадр", { let t = Instant::now(); for _ in 0..20 { p.paint(app); } t.elapsed().as_secs_f64() * 50.0 });
         p.close(app);
     }

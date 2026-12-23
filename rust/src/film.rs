@@ -12,15 +12,19 @@ fn put(dst: &mut [u8], w: i32, h: i32, src: &[u8], sw: i32, sh: i32, x: i32, y: 
     if a == 0 { return; }
     let (x0, x1) = (x.max(0), (x + sw).min(w));
     if x1 <= x0 { return; }
-    for j in y.max(0)..(y + sh).min(h) {
+    let (y0, y1) = (y.max(0), (y + sh).min(h));
+    if y1 <= y0 { return; }
+    let part = ((y1 - y0 + 7) / 8) as usize;
+    std::thread::scope(|t| for (n, d) in dst[(y0 * w * 4) as usize..(y1 * w * 4) as usize].chunks_mut(part * w as usize * 4).enumerate() { t.spawn(move || for (m, line) in d.chunks_mut(w as usize * 4).enumerate() {
+        let j = y0 + (n * part + m) as i32;
         let s = &src[(((j - y) * sw + x0 - x) * 4) as usize..(((j - y) * sw + x1 - x) * 4) as usize];
-        let d = &mut dst[((j * w + x0) * 4) as usize..((j * w + x1) * 4) as usize];
+        let d = &mut line[(x0 * 4) as usize..(x1 * 4) as usize];
         for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
             if s[3] == 0 && s[0] == 0 && s[1] == 0 && s[2] == 0 { continue; }
             let q = 255 - (s[3] as u32 * a >> 8);
             for i in 0..3 { d[i] = ((s[i] as u32 * a >> 8) + (d[i] as u32 * q + 127) / 255).min(255) as u8; }
         }
-    }
+    }); });
 }
 pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(plan).expect("план")).expect("план");
@@ -31,6 +35,9 @@ pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
     media::demo(media::State { title: m["title"].as_str().unwrap_or("").into(), artist: m["artist"].as_str().unwrap_or("").into(), app: "Spotify".into(), source: "", playing: true, position: n(m, "at"), duration: n(m, "len"), read: Instant::now(),
         cover: crate::pic::file(m["cover"].as_str().unwrap_or(""), 600).map(std::sync::Arc::new), shuffle: false, repeat: 0, can_shuffle: true, can_repeat: true, can_seek: true });
     let full = RECT { left: 0, top: 0, right: w, bottom: h };
+    // живой снег: на каждый кадр [идёт, сугробы, внизу, сила %, мышь x, мышь y] (x < -999 — мыши нет)
+    let snow = v["snow"].as_array().cloned().unwrap_or_default();
+    if !snow.is_empty() { let mut m = app.mons.remove(0); (m.all, m.work, m.scale) = (full, full, n(&v, "snow_k") as f32); app.mons = vec![m]; }
     let list = v["widgets"].as_array().cloned().unwrap_or_default();
     let mut tex = vec![];
     for q in &list {
@@ -60,6 +67,24 @@ pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
         let k = list.first().map(|q| n(q, "k") as f32).unwrap_or(1.0);
         if f % step == 0 { app.g.feed(&bg, w as u32, h as u32, sigma(app.look.blur) * k)?; }
         let mut frame = bg.clone();
+        let mut front = None;
+        if let Some(q) = snow.get(f) {
+            for (e, l) in app.wins.iter_mut().zip(&list) {
+                let c = &l["pos"][f];
+                e.covered = f > 0 && c[2].as_f64().unwrap_or(0.0) < 0.5;
+                e.pos = (c[0].as_f64().unwrap().round() as i32 - e.s.content.w as i32 / 2, c[1].as_f64().unwrap().round() as i32 - e.s.content.h as i32 / 2);
+            }
+            let g = |q: &Value, i: usize| q[i].as_f64().unwrap_or(0.0) as f32;
+            let was = &snow[f.saturating_sub(1)];
+            let on = crate::snow::Parts { fall: g(q, 0) > 0.0, caps: g(q, 1) > 0.0, ground: g(q, 2) > 0.0, power: g(q, 3) / 100.0 };
+            let mut sky = std::mem::take(&mut app.snow);
+            // до первого кадра прошла минута метели: снег уже лежит
+            if f == 0 { sky.reel(app, 3600, crate::snow::Parts { power: 3.0, ..on }, |_| None)?; sky.reel(app, 240, on, |_| None)?; }
+            let (back, fr) = sky.reel(app, (60.0 / fps).round() as usize, on, |t| (g(q, 4) > -999.0 && g(was, 4) > -999.0).then(|| (g(was, 4) + (g(q, 4) - g(was, 4)) * t, g(was, 5) + (g(q, 5) - g(was, 5)) * t)))?;
+            app.snow = sky;
+            put(&mut frame, w, h, &back, w, h, 0, 0, 1.0);
+            front = fr;
+        }
         for i in 0..app.wins.len() {
             let q = &list[i]["pos"][f];
             let e = &mut app.wins[i];
@@ -77,6 +102,7 @@ pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
             let a = list[i]["pos"][f][2].as_f64().unwrap_or(0.0) as f32;
             if a > 0.0 { let p = app.wins[i].pos; put(&mut frame, w, h, &app.g.read(&tex[i])?, tex[i].w as i32, tex[i].h as i32, p.0, p.1, a); }
         }
+        if let Some(px) = front { put(&mut frame, w, h, &px, w, h, 0, 0, 1.0); }
         if let Some(i) = &mut isl { if let Some((px, sw, sh, y)) = i.frame(f, &bg, w, h)? { put(&mut frame, w, h, &px, sw, sh, (w - sw) / 2, y, 1.0); } }
         if out.write_all(&frame).is_err() { break; }
         // часы виджетов настоящие, поэтому и кадры идут в настоящем времени
