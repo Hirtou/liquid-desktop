@@ -8,8 +8,12 @@ use std::collections::HashMap;
 pub struct Now { pub year: i32, pub month: i32, pub day: i32, pub wday: i32, pub h: i32, pub m: i32, pub s: i32 } // wday: 0 — понедельник
 pub fn now() -> Now {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    Now { year: t.wYear as i32, month: t.wMonth as i32, day: t.wDay as i32, wday: (t.wDayOfWeek as i32 + 6) % 7, h: t.wHour as i32, m: t.wMinute as i32, s: t.wSecond as i32 }
+    Now { year: t.wYear as i32, month: t.wMonth as i32, day: t.wDay as i32, wday: (t.wDayOfWeek as i32 + 6) % 7, h: t.wHour as i32, m: t.wMinute as i32, s: if cfg!(feature = "film") { second() } else { t.wSecond as i32 } }
 }
+#[cfg(feature = "film")]
+fn second() -> i32 { (crate::film::clock() as i32 + 8) % 60 }
+#[cfg(not(feature = "film"))]
+fn second() -> i32 { 0 }
 pub fn unix() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
 
 /// Дней от 1970-01-01 и обратно.

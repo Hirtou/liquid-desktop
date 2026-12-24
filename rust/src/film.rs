@@ -32,7 +32,7 @@ pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
     let (w, h, fps, count, step) = (n(&v, "w") as i32, n(&v, "h") as i32, n(&v, "fps"), n(&v, "n") as usize, (n(&v, "bg_every") as usize).max(1));
     app.st.read_only = true;
     let m = &v["music"];
-    media::demo(media::State { title: m["title"].as_str().unwrap_or("").into(), artist: m["artist"].as_str().unwrap_or("").into(), app: "Spotify".into(), source: "", playing: true, position: n(m, "at"), duration: n(m, "len"), read: Instant::now(),
+    media::demo(media::State { title: m["title"].as_str().unwrap_or("").into(), artist: m["artist"].as_str().unwrap_or("").into(), app: "Spotify".into(), source: "", playing: m["playing"].as_bool().unwrap_or(true), position: n(m, "at"), duration: n(m, "len"), read: Instant::now(),
         cover: crate::pic::file(m["cover"].as_str().unwrap_or(""), 600).map(std::sync::Arc::new), shuffle: false, repeat: 0, can_shuffle: true, can_repeat: true, can_seek: true });
     let full = RECT { left: 0, top: 0, right: w, bottom: h };
     // живой снег: на каждый кадр [идёт, сугробы, внизу, сила %, мышь x, мышь y] (x < -999 — мыши нет)
@@ -62,6 +62,8 @@ pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
     let mut bg = vec![0u8; (w * h * 4) as usize];
     let (start, mut late) = (Instant::now(), 0);
     for f in 0..count {
+        MS.store((f as f64 * 1000.0 / fps) as u64, std::sync::atomic::Ordering::Relaxed);
+        media::rewind(n(m, "at") + clock());
         if f % step == 0 { if inp.read_exact(&mut bg).is_err() { break; } }
         for s in &skins { if s.0 == f { app.st.set("app", "skin", s.1.as_str().into()); app.look = Look::read(&app.st); for e in &mut app.wins { e.dirty = true; } if let Some(i) = &mut isl { i.skin(&s.1); } } }
         let k = list.first().map(|q| n(q, "k") as f32).unwrap_or(1.0);
@@ -88,6 +90,18 @@ pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
         for i in 0..app.wins.len() {
             let q = &list[i]["pos"][f];
             let e = &mut app.wins[i];
+            // нажатия по плану: [кадр, tap|click|move|up, x, y] в точках виджета
+            for c in list[i]["acts"].as_array().into_iter().flatten().filter(|c| c[0].as_u64() == Some(f as u64)) {
+                let at = (c[2].as_f64().unwrap_or(0.0) as f32, c[3].as_f64().unwrap_or(0.0) as f32);
+                match c[1].as_str().unwrap_or("") {
+                    "tap" => { e.w.tap(at, &mut app.st); }
+                    "click" => { e.w.click(at, &mut app.st); }
+                    "move" => e.w.grab(at, &mut app.st, false),
+                    "up" => e.w.grab(at, &mut app.st, true),
+                    x => panic!("нажатие {x}"),
+                }
+                (e.dirty, e.due) = (true, Instant::now());
+            }
             if e.w.woke(&mut app.st) { e.dirty = true; }
             if Instant::now() >= e.due { if e.w.tick(&mut app.st) { e.dirty = true; } e.due = Instant::now() + e.w.every(&app.st); }
             let a = q[2].as_f64().unwrap_or(0.0) as f32;
@@ -105,17 +119,18 @@ pub fn run(app: &mut App, plan: &str) -> windows::core::Result<()> {
         if let Some(px) = front { put(&mut frame, w, h, &px, w, h, 0, 0, 1.0); }
         if let Some(i) = &mut isl { if let Some((px, sw, sh, y)) = i.frame(f, &bg, w, h)? { put(&mut frame, w, h, &px, sw, sh, (w - sw) / 2, y, 1.0); } }
         if out.write_all(&frame).is_err() { break; }
-        // часы виджетов настоящие, поэтому и кадры идут в настоящем времени
         let due = start + Duration::from_secs_f64((f + 1) as f64 / fps);
         if Instant::now() > due + Duration::from_millis(40) { late += 1; }
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }
     eprintln!("кадров {count}, опоздали {late}, заняло {:.1} с при {:.1}", start.elapsed().as_secs_f64(), count as f64 / fps);
     Ok(())
 }
+/// Свои часы съёмки (мс от начала ролика): анимации идут ровно, даже если кадры готовятся медленнее.
+static MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn clock() -> f64 { MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 }
 /// Похоже на музыку: бочка два раза в секунду, середина дышит, верх искрит.
 pub fn bands(n: usize) -> Vec<f32> {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() % 1000.0;
+    let t = clock();
     (0..n).map(|i| { let x = i as f64 / n as f64;
         let (beat, body) = ((-(t * 2.0 % 1.0) * 6.0).exp(), 0.35 + 0.25 * (x * 9.0 + t * 5.3).sin() * (x * 3.1 - t * 2.2).sin());
         (body + beat * (-x * 4.0).exp() * 0.7 + 0.18 * (t * 13.0 + i as f64 * 7.7).sin().abs() * (0.4 + 0.6 * x)).clamp(0.02, 1.0) as f32 }).collect()

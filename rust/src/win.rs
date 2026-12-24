@@ -64,7 +64,41 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 
-pub fn desktop() -> Option<HWND> { unsafe { FindWindowW(w!("Progman"), None).ok() } }
+pub fn progman() -> Option<HWND> {
+    #[cfg(test)]
+    if let Some(h) = desk_test::FAKE.get() { return Some(HWND(h as *mut _)); }
+    unsafe { FindWindowW(w!("Progman"), None).ok() }
+}
+fn has_icons(h: HWND) -> bool { unsafe { FindWindowExW(h, None, w!("SHELLDLL_DefView"), None).is_ok() } }
+/// Отдельное окно ярлыков. До Windows 11 24H2 живые обои, слайд-шоу и «Представление задач» переносят ярлыки
+/// из Progman в WorkerW, а обои кладут между ними: вставший прямо над Progman виджет оказывается ПОД обоями.
+fn icons_apart(p: HWND) -> Option<HWND> {
+    if has_icons(p) { return None; }
+    let mut h = HWND::default();
+    for _ in 0..64 { h = unsafe { FindWindowExW(None, h, w!("WorkerW"), None) }.ok()?; if has_icons(h) { return Some(h); } }
+    None
+}
+/// Окно рабочего стола с ярлыками: виджеты стоят прямо над ним.
+pub fn desktop() -> Option<HWND> { let p = progman()?; Some(icons_apart(p).unwrap_or(p)) }
+/// Окно, в котором нарисованы обои: с него снимаем фон под стекло.
+pub fn backdrop() -> Option<HWND> {
+    let p = progman()?;
+    let Some(i) = icons_apart(p) else { return Some(p) };
+    let b = unsafe { FindWindowExW(None, i, w!("WorkerW"), None) }.ok().filter(|h| { let r = rect(*h); r.right - r.left > 200 && r.bottom - r.top > 200 && unsafe { IsWindowVisible(*h).as_bool() } });
+    Some(b.unwrap_or(p))
+}
+/// Стоит ли окно выше рабочего стола d (иначе его не видно).
+fn over_desk(h: HWND, d: HWND) -> bool {
+    let mut x = unsafe { GetWindow(h, GW_HWNDNEXT) }.ok();
+    while let Some(n) = x { if n == d { return true; } x = unsafe { GetWindow(n, GW_HWNDNEXT) }.ok(); }
+    false
+}
+/// Живые обои запустились уже после нас и закрыли виджеты — поднять их обратно над столом.
+fn reseat(wins: &[HWND]) {
+    let Some(d) = desktop() else { return };
+    let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    for h in wins { if !over_desk(*h, d) { unsafe { let _ = SetWindowPos(*h, HWND_BOTTOM, 0, 0, 0, 0, f); } } }
+}
 
 pub fn create(title: &str, x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
     unsafe {
@@ -247,6 +281,10 @@ pub fn track_front(wins: &[HWND]) {
             let (d, mut x) = (desktop(), GetWindow(first, GW_HWNDNEXT).ok());
             loop { match x { Some(h) if Some(h) == d => break false, Some(h) => x = GetWindow(h, GW_HWNDNEXT).ok(), None => break d.is_some() } }
         });
+        if !front && !was {
+            thread_local! { static AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; }
+            if AT.get().is_none_or(|t| t.elapsed().as_secs() >= 1) { AT.set(Some(std::time::Instant::now())); reseat(wins); }
+        }
         if front == was { return; }
         FRONT.store(front, Relaxed);
         for h in wins {
@@ -261,12 +299,17 @@ pub fn track_front(wins: &[HWND]) {
     }
 }
 
+/// Окно-невидимка: прозрачное или служебное (оверлеи, помощники на весь экран). Виджеты оно не закрывает и игрой не считается.
+fn ghost(h: HWND) -> bool {
+    let (ex, st) = unsafe { (GetWindowLongW(h, GWL_EXSTYLE) as u32, GetWindowLongW(h, GWL_STYLE) as u32) };
+    ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP).0 != 0 || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 && st & WS_CAPTION.0 != WS_CAPTION.0)
+}
 /// Чужие окна, за которыми ничего не видно (без прозрачных и спрятанных системой).
 pub fn covers() -> Vec<RECT> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let v = &mut *(l.0 as *mut Vec<RECT>);
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return TRUE; }
-        if GetWindowLongW(h, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP).0 != 0 { return TRUE; }
+        if ghost(h) { return TRUE; }
         let mut cloak = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloak as *mut _ as _, 4);
         if cloak != 0 { return TRUE; }
@@ -279,6 +322,56 @@ pub fn covers() -> Vec<RECT> {
     }
     let mut v = vec![];
     unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut v as *mut _ as isize)); }
+    v
+}
+
+/// Окно верхнего уровня глазами журнала.
+pub struct Top { pub h: HWND, pub class: String, pub exe: String, pub r: RECT, pub shell: bool, pub icons: bool, pub plain: bool, pub solid: bool, pub through: bool, pub topmost: bool, pub front: bool }
+impl Top {
+    /// Обычную программу не называем: в журнале незачем знать, чем человек занят.
+    pub fn name(&self) -> String { if self.plain { "обычной программы".into() } else { format!("[{}] {}", self.class, self.exe) } }
+}
+pub fn exists(h: HWND) -> bool { unsafe { IsWindow(h).as_bool() } }
+/// Показано ли окно и не спрятано ли системой.
+pub fn state(h: HWND) -> (bool, u32) {
+    let mut c = 0u32;
+    unsafe { let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut _ as _, 4); (IsWindowVisible(h).as_bool(), c) }
+}
+fn exe_of(h: HWND) -> String {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let mut id = 0;
+        GetWindowThreadProcessId(h, Some(&mut id));
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else { return "?".into() };
+        let (mut b, mut n) = ([0u16; 512], 512u32);
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(p);
+        if ok { String::from_utf16_lossy(&b[..n as usize]).rsplit('\\').next().unwrap_or("?").to_string() } else { "?".into() }
+    }
+}
+/// Видимые окна сверху вниз.
+pub fn stack() -> Vec<Top> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let v = &mut *(l.0 as *mut Vec<Top>);
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || state(h).1 != 0 { return TRUE; }
+        let mut c = [0u16; 64];
+        let n = GetClassNameW(h, &mut c);
+        let class = String::from_utf16_lossy(&c[..n as usize]);
+        let (ex, st) = (GetWindowLongW(h, GWL_EXSTYLE) as u32, GetWindowLongW(h, GWL_STYLE) as u32);
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, 16).is_err() { let _ = GetWindowRect(h, &mut r); }
+        let ours = class.starts_with("LiquidDesktop");
+        let shell = matches!(class.as_str(), "Progman" | "WorkerW");
+        let plain = !shell && !ours && (ex & WS_EX_APPWINDOW.0 != 0 || st & WS_CAPTION.0 == WS_CAPTION.0 || ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST).0 == 0);
+        if r.right > r.left && r.bottom > r.top {
+            v.push(Top { h, shell, icons: shell && has_icons(h), plain, solid: !shell && !ours && !ghost(h), through: ex & WS_EX_TRANSPARENT.0 != 0, topmost: ex & WS_EX_TOPMOST.0 != 0, front: GetForegroundWindow() == h, exe: String::new(), class, r });
+        }
+        TRUE
+    }
+    let mut v: Vec<Top> = vec![];
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut v as *mut _ as isize)); }
+    // имя программы нужно только большим служебным окнам
+    for t in &mut v { if !t.plain && t.r.right - t.r.left > 400 { t.exe = exe_of(t.h); } }
     v
 }
 
@@ -392,6 +485,8 @@ pub fn game(mons: &[Mon]) -> bool {
         let n = GetClassNameW(h, &mut c);
         if h.is_invalid() || matches!(String::from_utf16_lossy(&c[..n as usize]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "XamlExplorerHostIslandWindow" | "LiquidDesktopWidget" | "LiquidDesktopPane" | "LiquidDesktopIsland") { return false; }
         let mut r = RECT::default();
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TRANSPARENT.0 != 0 || ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 { return false; } // оверлей, а не игра
         if GetWindowRect(h, &mut r).is_err() || GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 { return false; }
         mons.iter().any(|m| r.left <= m.all.left && r.top <= m.all.top && r.right >= m.all.right && r.bottom >= m.all.bottom)
     }
@@ -446,5 +541,60 @@ pub fn tray_icon(h: HWND, add: bool, icon: HICON, tip: &str) {
             uCallbackMessage: TRAY, hIcon: icon, ..Default::default() };
         for (a, b) in d.szTip.iter_mut().take(127).zip(tip.encode_utf16()) { *a = b; }
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &d);
+    }
+}
+
+#[cfg(test)]
+mod desk_test {
+    use super::*;
+    thread_local! { pub static FAKE: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) }; }
+    unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+    /// Стол Windows 10 с живыми обоями, понарошку и за краем экрана: ярлыки в WorkerW, под ним WorkerW с обоями, ниже Progman.
+    #[test]
+    fn overlay_is_not_a_cover() {
+        unsafe {
+            let inst = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: inst.into(), lpszClassName: w!("LiquidFakeOverlay"), ..Default::default() });
+            let make = |ex| { let h = CreateWindowExW(ex, w!("LiquidFakeOverlay"), w!("t"), WS_POPUP, -9000, -9000, 300, 300, None, None, inst, None).unwrap(); let _ = ShowWindow(h, SW_SHOWNOACTIVATE); h };
+            let has = || covers().iter().any(|r| r.left == -9000 && r.top == -9000);
+            let a = make(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST);
+            assert!(!has(), "служебное окно не закрывает виджеты");
+            let b = make(WS_EX_APPWINDOW);
+            assert!(has(), "обычное окно закрывает");
+            for h in [a, b] { let _ = DestroyWindow(h); }
+        }
+    }
+    #[test]
+    fn split_desktop() {
+        unsafe {
+            let inst = GetModuleHandleW(None).unwrap();
+            for c in [w!("WorkerW"), w!("SHELLDLL_DefView"), w!("LiquidFakeProgman")] { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: inst.into(), lpszClassName: c, ..Default::default() }); }
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let top = |c| { let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, c, w!("t"), WS_POPUP, -9000, -9000, 300, 300, None, None, inst, None).unwrap(); let _ = ShowWindow(h, SW_SHOWNOACTIVATE); let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, f); h };
+            let icons = |p| CreateWindowExW(Default::default(), w!("SHELLDLL_DefView"), w!(""), WS_CHILD, 0, 0, 10, 10, p, None, inst, None).unwrap();
+            let prog = top(w!("LiquidFakeProgman"));
+            FAKE.set(Some(prog.0 as isize));
+            let one = icons(prog);
+            assert_eq!((desktop(), backdrop()), (Some(prog), Some(prog)));
+            let w = create("t", -9000, -9000, 100, 100).unwrap();
+            let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
+            reseat(&[w]);
+            assert!(over_desk(w, prog));
+            // включились живые обои: ярлыки уехали, виджет оказался под обоями
+            DestroyWindow(one).unwrap();
+            let (wall, ico) = (top(w!("WorkerW")), top(w!("WorkerW")));
+            icons(ico);
+            assert_eq!((desktop(), backdrop()), (Some(ico), Some(wall)));
+            assert!(!over_desk(w, ico), "проверка бессмысленна: виджет и так сверху");
+            reseat(&[w]);
+            assert!(over_desk(w, ico) && over_desk(ico, wall) && over_desk(wall, prog));
+            // и новый виджет сразу встаёт поверх
+            let n = create("t", -9000, -9000, 100, 100).unwrap();
+            let _ = ShowWindow(n, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(n, HWND_BOTTOM, 0, 0, 0, 0, f);
+            assert!(over_desk(n, ico));
+            for h in [n, w, ico, wall, prog] { let _ = DestroyWindow(h); }
+            FAKE.set(None);
+        }
     }
 }

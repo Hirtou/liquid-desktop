@@ -38,6 +38,7 @@ pub struct Win {
     pub snow: snow::Cap,
     jelly: crate::jelly::Jelly,
     mesh: Option<Vec<[f32; 2]>>,
+    pub log: crate::diag::Seen,
     bent: bool, // сетка поменялась — показать заново
 }
 impl Win {
@@ -61,12 +62,13 @@ impl Win {
     pub fn draw(&mut self, g: &Gpu, st: &Store, look: &Look) {
         let (dark, size, k, cap) = (self.dark, self.size, self.scale, &self.snow);
         let w = &mut self.w;
-        let _ = g.draw(&self.s, |d| {
+        let r = g.draw(&self.s, |d| {
             let p = paint::Paint::new(d, &g.d2f, dark, look, size, SHADOW, k);
             w.paint(&p, st);
             if let Some(l) = look.skin.lights { snow::lights(&p, p.card, 26.0, &l); }
             snow::cap(&p, p.card, cap);
         });
+        self.log.draw = r.err().map(|e| e.to_string()).unwrap_or_default();
         self.dirty = false;
     }
 }
@@ -107,6 +109,7 @@ pub struct App {
     spawned: i32,
     phase: u32, lit: usize, shine: Instant,
     pub upd: crate::update::Update,
+    pub diag: crate::diag::Diag,
     pub started: Instant,
     pub style_no: u32, // растёт с каждой сменой вида: по нему превью знают, что устарели
     pub menu_open: bool,
@@ -126,7 +129,7 @@ impl App {
         let look = Look::read(&st);
         let now = Instant::now();
         Ok(App { look, st, g: Gpu::new()?, mons: win::monitors(), wins: vec![], hidden: vec![], hub: HWND::default(), panes: vec![], grab: None, drag: None, swipe: None, reblur: false, tip: None, quit: false,
-            clock: (now, now), snow: Default::default(), game: false, spawned: 0, phase: 0, lit: usize::MAX, shine: now, upd: Default::default(), started: now, style_no: 0, menu_open: false, menu: None })
+            clock: (now, now), snow: Default::default(), game: false, spawned: 0, phase: 0, lit: usize::MAX, shine: now, upd: Default::default(), diag: Default::default(), started: now, style_no: 0, menu_open: false, menu: None })
     }
     /// Тёмные ли свои окна: тема каталога, «Авто» — как приложения Windows.
     pub fn dark_windows(&self) -> bool {
@@ -156,7 +159,7 @@ impl App {
         let hwnd = if windowed { let h = win::create(w.title(), pos.0, pos.1, px(size.0), px(size.1))?; if w.takes_files() { win::accept_files(h); } Some(h) } else { None };
         let s = self.g.surface(hwnd, px(size.0) as u32, px(size.1) as u32)?;
         let dark = self.look.dark(&self.st.str(k, "theme", "auto")).unwrap_or(true);
-        self.wins.push(Win { w, hwnd, s, pos, size, scale, mon: m.all, due: Instant::now(), dirty: true, nudged: false, stale: true, covered: false, hover: None, born: windowed.then(Instant::now), blink: None, dark, fix: 0.0, probe: None, jelly: Default::default(), mesh: None, bent: false, snow: Default::default() });
+        self.wins.push(Win { w, hwnd, s, pos, size, scale, mon: m.all, due: Instant::now(), dirty: true, nudged: false, stale: true, covered: false, hover: None, born: windowed.then(Instant::now), blink: None, dark, fix: 0.0, probe: None, jelly: Default::default(), mesh: None, bent: false, snow: Default::default(), log: Default::default() });
         if windowed { let i = self.wins.len() - 1; self.keep_on_screen(i, true); }
         Ok(())
     }
@@ -522,6 +525,7 @@ impl App {
     }
     /// Включить или выключить виджет — решение пользователя, запоминаем.
     pub fn toggle(&mut self, key: &str) {
+        log::line(&format!("виджет {key}: {}", if self.find(key).is_some() { "выключают" } else { "включают" }));
         if let Some(i) = self.find(key) {
             self.st.set(key, "visible", false.into());
             self.hide(i);
@@ -536,7 +540,7 @@ impl App {
     }
     fn tray_menu(&mut self) {
         let t = |s: &str| self.st.tr(s);
-        let mut v = vec![Menu::Item(t("Открыть"), false, 1), self.skin_menu(), Menu::Item(t("Обновить виджеты"), false, 2), Menu::Item(t("Сообщить об ошибке"), false, 3), Menu::Item(t("Сообщить на GitHub"), false, 4), Menu::Item(t("Поддержать автора"), false, 5)];
+        let mut v = vec![Menu::Item(t("Открыть"), false, 1), self.skin_menu(), Menu::Item(t("Обновить виджеты"), false, 2), Menu::Item(t("Сообщить об ошибке"), false, 3), Menu::Item(t("Папка с логами"), false, 7), Menu::Item(t("Сообщить на GitHub"), false, 4), Menu::Item(t("Поддержать автора"), false, 5)];
         if let Some(u) = self.upd.menu(&self.st) { v.push(Menu::Item(u, false, 6)); }
         v.extend([Menu::Line, Menu::Item(t("Выход"), false, 9)]);
         self.menu = Some((self.hub, v, Box::new(|a, id| a.tray_command(id))));
@@ -549,13 +553,16 @@ impl App {
             4 => crate::report::github(self),
             5 => crate::report::support(),
             6 => crate::update::go(self),
+            7 => { let d = log::dir(); let _ = std::fs::create_dir_all(&d); crate::win::open(&d.to_string_lossy()); }
             9 => self.quit = true,
             n @ 200..=299 => self.set_skin(SKINS[n as usize - 200].id),
             _ => {}
         }
     }
     pub fn show(&mut self, w: Box<dyn Widget>) {
-        if let Err(e) = self.add(w, true) { log::line(&format!("виджет: {e}")); return; }
+        let key = w.key();
+        if let Err(e) = self.add(w, true) { log::line(&format!("виджет {key}: НЕ СОЗДАЛСЯ: {e}")); return; }
+        if let Some(w) = self.wins.last() { let c = w.card(); log::line(&format!("виджет {key}: создан, {}x{} @{},{}, масштаб {}", c.right - c.left, c.bottom - c.top, c.left, c.top, w.scale)); }
         if let Some(w) = self.wins.last_mut() { w.w.seen(true); }
         self.frame(false);
         if let Some(h) = self.wins.last().and_then(|w| w.hwnd) { unsafe { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
@@ -635,7 +642,7 @@ impl App {
         }
         let o = self.g.origin();
         for w in &mut self.wins {
-            if w.covered && w.born.is_none() || !(fresh || w.dirty || w.stale || w.bent) { continue; }
+            if w.covered && w.born.is_none() && w.log.frames > 0 || !(fresh || w.dirty || w.stale || w.bent) { continue; }
             let glass = fresh || w.dirty || w.stale;
             Self::judge(w, &self.g, &self.st, &self.look, fresh, o);
             if w.dirty { w.draw(&self.g, &self.st, &self.look); }
@@ -643,7 +650,10 @@ impl App {
             let mut p = w.params(&self.look, o);
             w.bent = false;
             let r = match &w.mesh { Some(m) => self.g.present_warped(&mut w.s, &mut p, &w.mon, m, glass), None => self.g.present(&w.s, &mut p, &w.mon) };
-            if let Err(e) = r { log::line(&format!("кадр: {e}")); }
+            match r {
+                Ok(()) => { if self.g.has_desk() { w.log.frames = w.log.frames.saturating_add(1); w.log.error.clear(); } }
+                Err(e) => { let e = e.to_string(); if w.log.error != e { log::line(&format!("виджет {}: кадр: {e}", w.w.key())); w.log.error = e; } }
+            }
         }
     }
     /// Тёмное или светлое стекло над этим местом и хватает ли контраста тексту: редкий замер яркости под виджетом.
@@ -741,7 +751,7 @@ impl App {
     pub fn wait(&self) -> u32 {
         let now = Instant::now();
         let mut next = self.clock.1;
-        if !self.game && self.wins.iter().any(|w| !w.covered) { next = next.min(self.clock.0); }
+        if (!self.game && self.wins.iter().any(|w| !w.covered)) || (!self.wins.is_empty() && !self.g.has_desk()) { next = next.min(self.clock.0); }
         for w in &self.wins { if let Some(d) = w.jelly.due() { next = next.min(now + d); } }
         for w in &self.wins { if (!w.covered && !self.game) || w.w.always() { next = next.min(w.due); } if w.born.is_some() || w.blink.is_some() { next = next.min(now + Duration::from_millis(8)); } }
         for p in &self.panes { if let Some(d) = p.due() { next = next.min(d); } if p.kind == Kind::Popup { next = next.min(now + Duration::from_millis(30)); } }
@@ -755,8 +765,8 @@ impl App {
         let hz = if self.boost() { 60.0 } else { self.st.num("app", "glass_hz").unwrap_or(30.0).clamp(5.0, 60.0) };
         let step = Duration::from_secs_f64(1.0 / hz);
         let now = Instant::now();
-        if now >= self.clock.1 { self.check(); self.clock.1 = now + Duration::from_millis(250); crate::update::tick(self); crate::island_link::watch(self); }
-        let g = now >= self.clock.0 && !self.game;
+        if now >= self.clock.1 { self.check(); self.clock.1 = now + Duration::from_millis(250); crate::update::tick(self); crate::island_link::watch(self); crate::diag::tick(self); }
+        let g = now >= self.clock.0 && (!self.game || !self.g.has_desk()); // без картинки стола виджет не появится вовсе — первую берём и в игре
         if g { self.clock.0 += step; if now > self.clock.0 { self.clock.0 = now + step; } } // копим срок, а не «от сейчас»: иначе 30 кадров превращаются в 21
         self.jellies();
         let mut sky = std::mem::take(&mut self.snow);
@@ -782,6 +792,16 @@ impl App {
             }
             for p in &mut self.panes { p.closed = true; }
         }
+    }
+    /// Окно есть, а на экране его нет: собрать картинку заново и поставить на место.
+    pub fn heal(&mut self, i: usize) {
+        let w = &mut self.wins[i];
+        let Some(h) = w.hwnd else { return };
+        w.s.free();
+        let (pw, ph) = (w.s.content.w, w.s.content.h);
+        match self.g.surface(Some(h), pw, ph) { Ok(s) => w.s = s, Err(e) => log::line(&format!("виджет {}: заново не собрался: {e}", w.w.key())) }
+        (w.dirty, w.stale, w.probe) = (true, true, None);
+        unsafe { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     }
     pub fn preview_icon(&self, p: &paint::Paint, key: &str, x: f32, y: f32, s: f32) { icons::tile(p, base_of(key), x, y, s); }
 }

@@ -51,7 +51,10 @@ fn block(p: &Paint, c: (f32, f32), half: f32, col: usize) {
 }
 fn fade(p: &Paint, a: f32, q: R, f: impl FnOnce()) { if a >= 0.999 { f() } else if a > 0.0 { p.clip(None, q, a, None, f) } }
 impl Block {
+    #[cfg(not(feature = "film"))]
     fn now(&self) -> f32 { self.t.elapsed().as_secs_f32() }
+    #[cfg(feature = "film")]
+    fn now(&self) -> f32 { crate::film::clock() as f32 }
     fn fits(&self, c: &[Cell], r0: i32, c0: i32) -> bool { c.iter().all(|(r, k)| { let (r, k) = (r0 + r, c0 + k); (0..N as i32).contains(&r) && (0..N as i32).contains(&k) && self.grid[r as usize][k as usize] < 0 }) }
     fn anywhere(&self, s: usize) -> bool { let c = cells(s); (0..N as i32).any(|r| (0..N as i32).any(|k| self.fits(&c, r, k))) }
     fn deal(&mut self) {
@@ -62,6 +65,8 @@ impl Block {
         let mut cols: Vec<usize> = (0..PAL.len()).collect();
         let now = self.now();
         for i in 0..3 { let c = cols.swap_remove(rand(cols.len())); self.pieces[i] = Some((v[i], c)); self.spawn[i] = now + i as f32 * 0.09; }
+        #[cfg(feature = "film")] // в ролике после чистки всегда одни и те же фигуры: склейка двух съёмок
+        { self.pieces = [Some((13, 3)), Some((9, 1)), Some((3, 4))]; }
     }
     fn load(&mut self, st: &mut Store) {
         self.begun = true;

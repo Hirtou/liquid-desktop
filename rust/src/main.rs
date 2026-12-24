@@ -6,6 +6,7 @@ mod audio;
 mod bg;
 mod comet;
 mod config;
+mod diag;
 mod spotify;
 mod spectrum;
 mod media;
@@ -287,7 +288,15 @@ fn offline(app: &mut App, shot: Option<String>, bench: Option<f64>) -> windows::
     Ok(())
 }
 
-fn main() -> windows::core::Result<()> {
+/// Не запустилось — причина в журнале: своего окна с ошибкой у программы нет.
+fn main() {
+    if let Err(e) = go() {
+        log::start(&report::system(&config::Store::load()));
+        log::line(&format!("программа НЕ ЗАПУСТИЛАСЬ: {e}"));
+        std::process::exit(1);
+    }
+}
+fn go() -> windows::core::Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         RoInitialize(RO_INIT_SINGLETHREADED)?;
@@ -310,6 +319,9 @@ fn main() -> windows::core::Result<()> {
             if !quiet { let _ = AllowSetForegroundWindow(u32::MAX); ipc::send(ipc::WIDGETS, &section.map(|s| format!("section {s}")).unwrap_or("show".into())); }
             return Ok(());
         }
+        log::start(&report::system(&app.st));
+        log::line(&format!("рисую на: {}", app.g.about()));
+        log::line(&report::shell());
         win::dark_menus();
         app.hub = win::create("Liquid Desktop", 0, 0, 0, 0)?;
         bg::HUB.store(app.hub.0 as isize, std::sync::atomic::Ordering::Relaxed);
@@ -317,6 +329,9 @@ fn main() -> windows::core::Result<()> {
         let _ = AddClipboardFormatListener(app.hub);
         let mut v = widgets::all();
         for base in widgets::COPYABLE { for n in app.copies(base) { v.extend(widgets::copy(base, n)); } }
+        let off: Vec<&str> = v.iter().map(|w| w.key()).filter(|k| app.st.flag(k, "visible", widgets::base_of(k) != *k) && !page_mods::enabled(&app.st, k)).collect();
+        log::line(&format!("включены: {}", { let on: Vec<&str> = v.iter().map(|w| w.key()).filter(|k| app.st.flag(k, "visible", widgets::base_of(k) != *k) && !off.contains(k)).collect(); if on.is_empty() { "ни одного".into() } else { on.join(", ") } }));
+        if !off.is_empty() { log::line(&format!("включены, но их мод выключен: {}", off.join(", "))); }
         for w in v { if app.st.flag(w.key(), "visible", widgets::base_of(w.key()) != w.key()) && page_mods::enabled(&app.st, w.key()) { app.show(w); } else { app.hidden.push(w); } }
         ipc::listen(ipc::WIDGETS);
         autostart::adopt();
@@ -324,6 +339,7 @@ fn main() -> windows::core::Result<()> {
         if !quiet { catalog::open(&mut app, section.as_deref()); } // как обычная программа: запустили сами — открыть окно
         run(&mut app);
         for w in &mut app.wins { w.w.leave(&mut app.st); }
+        log::line("выход");
         win::tray(app.hub, false);
     }
     Ok(())

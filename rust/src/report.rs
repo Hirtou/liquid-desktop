@@ -60,9 +60,9 @@ fn tail(p: &Path, n: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&b).into_owned())
 }
 fn logs(st: &Store) -> Vec<(&'static str, PathBuf)> {
-    let mut v = vec![("widgets", log::path())];
-    if let Some(f) = island_link::folder(st) { v.push(("island", f.join("island.log"))); }
-    v.push(("island-rust", log::path().with_file_name("island.log")));
+    let mut v = vec![("widgets", log::of("widgets"))];
+    if let Some(f) = island_link::folder(st) { v.push(("island-python", f.join("island.log"))); }
+    v.push(("island", log::of("island")));
     v
 }
 fn last_error(p: &Path, limit: usize) -> String {
@@ -78,15 +78,16 @@ fn last_error(p: &Path, limit: usize) -> String {
 fn issue(st: &Store, limit: usize) -> String {
     let on: Vec<&str> = st.data.iter().filter(|(_, v)| v["visible"] == true).map(|(k, _)| k.as_str()).collect();
     let mut b = format!("**What happened?**\n\n\n**Steps to reproduce**\n1. \n\n---\nLiquid Desktop {} · {} · language {}\nWidgets on screen: {}\n", version(st), windows(), st.lang(), if on.is_empty() { "none".into() } else { on.join(", ") });
-    for (n, p) in logs(st) { let e = last_error(&p, limit); if !e.is_empty() { b += &format!("\n<details><summary>Last error ({n}.log)</summary>\n\n```\n{e}\n```\n</details>\n"); } }
+    for (n, p) in logs(st) { let e = last_error(&p, limit); if !e.is_empty() { b += &format!("\n<details><summary>Last error ({n}.txt)</summary>\n\n```\n{e}\n```\n</details>\n"); } }
     let u = format!("{REPO}/issues/new?{}", crate::net::query(&[("title", "Bug: "), ("labels", "bug"), ("body", &b)]));
     if u.len() > 7500 && limit > 200 { issue(st, limit / 2) } else { u }
 }
 pub fn github(app: &mut App) { win::open(&issue(&app.st, 1800)); }
 
-fn system(app: &App) -> String {
+/// Версия программы, Windows, процессор, видеокарта, экраны: шапка журнала и отчёта.
+pub fn system(st: &Store) -> String {
     use windows::Win32::{Graphics::Gdi::*, System::Registry::HKEY_LOCAL_MACHINE, System::SystemInformation::*};
-    let mut v = vec![format!("Liquid Desktop {}", version(&app.st)), windows()];
+    let mut v = vec![format!("Liquid Desktop {}", version(st)), windows()];
     if let Some(c) = sys::reg_text(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString") { v.push(format!("CPU: {}", c.trim())); }
     v.push(format!("logical CPUs: {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)));
     let mut g: Vec<String> = vec![];
@@ -101,6 +102,15 @@ fn system(app: &App) -> String {
     if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { v.push(format!("RAM: {:.1} GB", m.ullTotalPhys as f64 / (1u64 << 30) as f64)); }
     for (n, m) in win::monitors().iter().enumerate() { v.push(format!("screen #{n}: {}x{} @{},{} scale {}", m.all.right - m.all.left, m.all.bottom - m.all.top, m.all.left, m.all.top, m.scale)); }
     clean(&v.join("\n")) + "\n"
+}
+/// Как настроена оболочка Windows: от этого зависит, увидит ли человек виджеты.
+pub fn shell() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let on = |v: Option<u32>| match v { Some(0) => "выкл", Some(_) => "вкл", None => "?" };
+    let dwm = unsafe { windows::Win32::Graphics::Dwm::DwmIsCompositionEnabled() }.map(|b| b.as_bool() as u32).ok();
+    let wall = sys::reg_num(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers", "BackgroundType").map(|n| match n { 0 => "картинка", 1 => "цвет", 2 => "слайд-шоу", 3 => "Windows: интересное", _ => "другое" }).unwrap_or("?");
+    let icons = sys::reg_num(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideIcons").map(|n| (n == 0) as u32).or(Some(1));
+    format!("оболочка: композиция {}, прозрачность {}, обои — {wall}, ярлыки {}, удалённый рабочий стол {}", on(dwm), on(sys::reg_num(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency")), on(icons), on(Some(unsafe { GetSystemMetrics(SM_REMOTESESSION) } as u32)))
 }
 /// Архив без сжатия: заголовки да содержимое.
 fn pack(files: &[(String, Vec<u8>)]) -> Vec<u8> {
@@ -135,8 +145,8 @@ fn settings(st: &Store) -> Value {
     Value::Object(m)
 }
 pub fn files(app: &App) -> Vec<(String, Vec<u8>)> {
-    let mut v = vec![("system.txt".to_string(), system(app).into_bytes())];
-    for (n, p) in logs(&app.st) { for (s, p) in [("", p.clone()), (".old", p.with_extension("old.log"))] { if let Some(t) = tail(&p, 1 << 20).filter(|t| !t.is_empty()) { v.push((format!("{n}{s}.log"), clean(&t).into_bytes())); } } }
+    let mut v = vec![("system.txt".to_string(), system(&app.st).into_bytes())];
+    for (n, p) in logs(&app.st) { for (s, p) in [("", p.clone()), ("-old", if n == "island-python" { p.with_extension("old.log") } else { log::old(&p) })] { if let Some(t) = tail(&p, 1 << 20).filter(|t| !t.is_empty()) { v.push((format!("{n}{s}.txt"), clean(&t).into_bytes())); } } }
     v.push(("widgets-settings.json".into(), clean(&serde_json::to_string_pretty(&settings(&app.st)).unwrap_or_default()).into_bytes()));
     let i: Map<String, Value> = island_link::read(&app.st).into_iter().filter(|(k, v)| v.is_boolean() || v.is_number() || ["look", "lang", "hotkey"].contains(&k.as_str())).collect();
     if !i.is_empty() { v.push(("island-settings.json".into(), serde_json::to_string_pretty(&i).unwrap_or_default().into_bytes())); }

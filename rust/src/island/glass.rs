@@ -98,7 +98,7 @@ fn desk(q: [i32; 4], sw: usize, sh: usize) -> Option<Small> {
     static C: Mutex<Option<(Instant, Pic, i32, i32)>> = Mutex::new(None);
     let mut c = C.lock().unwrap();
     if c.as_ref().is_none_or(|c| c.0.elapsed().as_millis() > 150) {
-        let p = crate::win::desktop()?;
+        let p = crate::win::progman()?;
         let r = rect(p);
         *c = dib(r.right - r.left, r.bottom - r.top, |d| unsafe { PrintWindow(p, d, PRINT_WINDOW_FLAGS(2)).as_bool() }).map(|pic| (Instant::now(), pic, r.left, r.top));
     }

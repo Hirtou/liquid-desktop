@@ -85,6 +85,7 @@ Filename: "{app}\liquid-desktop.exe"; Parameters: "--cleanup"; WorkingDir: "{app
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.log"
+Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\icon_cache"
 
 [Code]

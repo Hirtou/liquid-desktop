@@ -1066,6 +1066,7 @@ pub fn main() -> Result<()> {
         let test = std::env::var("ISLAND_Y").is_ok(); // пробный запуск ниже настоящего острова: ничего не пишет и не мешает
         let _one = CreateMutexW(None, false, if test { w!("LiquidIslandTest") } else { w!("Local\\LiquidDesktop.Island") })?;
         if GetLastError() == ERROR_ALREADY_EXISTS { return Ok(()); }
+        if !test { crate::log::start(&crate::report::system(&crate::config::Store::load())); }
         win::dark_menus();
         let mut i = Box::new(Isl::new(test)?);
         i.test = false;

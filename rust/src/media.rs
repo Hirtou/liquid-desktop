@@ -72,7 +72,7 @@ pub fn start() {
             unsafe { let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED); }
             let mut r = Reader::default();
             loop {
-                match r.read() { Ok(s) => put(s), Err(e) => { r.manager = None; crate::log::line(&format!("опрос музыки: {e}")); put(None); } }
+                match r.read() { Ok(s) => put(s), Err(e) => { r.manager = None; if e.code().is_err() { crate::log::line(&format!("опрос музыки: {e}")); } put(None); } /* «успешно завершено» — просто нет плеера */ }
                 // в игре на весь экран виджетов не видно — спрашивать реже
                 let wait = if crate::win::FULL.load(std::sync::atomic::Ordering::Relaxed) { 3000 } else { 1000 };
                 let mut c = rx.recv_timeout(Duration::from_millis(wait)).ok();

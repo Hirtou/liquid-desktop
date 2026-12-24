@@ -28,3 +28,5 @@ pub fn expand(s: &str) -> String {
     }
     out + rest
 }
+/// Номер сборки Windows: 10-я — до 22000.
+pub fn build() -> u32 { reg_text(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|v| v.trim().parse().ok()).unwrap_or(0) }

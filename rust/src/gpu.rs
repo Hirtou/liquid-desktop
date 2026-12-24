@@ -55,20 +55,29 @@ struct Slow { hwnd: isize, got: Arc<Mutex<Option<crate::paint::Pic>>>, stop: Arc
 impl Drop for Slow { fn drop(&mut self) { self.stop.store(true, Relaxed); } }
 impl Slow {
     fn new() -> Option<Slow> {
-        let h = crate::win::desktop()?;
+        let h = crate::win::backdrop()?;
         let r = crate::win::rect(h);
         let (size, hwnd) = ((r.right - r.left, r.bottom - r.top), h.0 as isize);
         let (got, stop) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
         let asked = Arc::new(Mutex::new(Instant::now()));
         let (g, s, a) = (got.clone(), stop.clone(), asked.clone());
         std::thread::spawn(move || {
-            let (mut was, mut same) = (0u64, 0u32);
+            let (mut was, mut same, mut good, mut told) = (0u64, 0u32, false, false);
+            let blind = std::env::var_os("LIQUID_BLIND").is_some(); // проверка: стол не снимается никак
             while !s.load(Relaxed) {
                 // игра или всё закрыто окнами — кадры никому не нужны
                 if a.lock().unwrap().elapsed().as_secs() >= 2 { std::thread::sleep(Duration::from_millis(100)); continue; }
                 let t = Instant::now();
-                let p = crate::island::glass::dib(size.0, size.1, |d| unsafe { windows::Win32::Storage::Xps::PrintWindow(HWND(hwnd as *mut _), d, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)).as_bool() });
+                let print = |h: HWND| crate::island::glass::dib(size.0, size.1, |d| unsafe { windows::Win32::Storage::Xps::PrintWindow(h, d, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)).as_bool() });
+                let dark = |p: &crate::paint::Pic| p.px.chunks_exact(4).step_by(61).all(|c| c[0].max(c[1]).max(c[2]) < 6);
+                let mut p = print(HWND(hwnd as *mut _));
+                // отказ или сплошная чернота: на Windows 10 обои могут лежать в другом окне стола. Если черно везде — берём файл обоев (stand_in)
+                if !good && p.as_ref().is_none_or(dark) { p = crate::win::progman().filter(|h| h.0 as isize != hwnd).and_then(print).filter(|p| !dark(p)); }
+                if blind { p = None; }
+                if p.is_none() && !told { told = true; crate::log::line("стол: запасной снимок тоже не вышел (отказ или сплошная чернота), пробую дальше"); }
+                if p.is_none() { same = same.saturating_add(1); }
                 if let Some(p) = p {
+                    good = true;
                     // каждая 61-я точка: сменилась ли картинка
                     let n = p.px.chunks_exact(4).step_by(61).fold(1469598103934665603u64, |h, c| (h ^ u32::from_le_bytes([c[0], c[1], c[2], 0]) as u64).wrapping_mul(1099511628211));
                     if n == was { same = same.saturating_add(1); } else { (was, same) = (n, 0); *g.lock().unwrap() = Some(p); }
@@ -139,6 +148,10 @@ pub struct Gpu {
     framed: bool,      // рамку захвата не убрать — снимаем стол по-старому
     looks: (u32, Option<Instant>), // сколько раз искали рамку и когда искать снова
     tried: Option<std::time::Instant>,
+    stand: (i32, i32), // левый верх подставной картинки: пока живого снимка нет
+    asked: Option<Instant>, // когда стол понадобился впервые
+    fails: u32,
+    looked: std::cell::Cell<Instant>,
     pub frames: u64,
     pub full: Option<Tex>, // полный кадр стола — только для снимка в файл
     pub keep: bool,
@@ -180,7 +193,11 @@ impl Gpu {
     pub fn new() -> Result<Gpu> {
         unsafe {
             let (mut dev, mut ctx) = (None, None);
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+            let mut make = |kind| D3D11CreateDevice(None, kind, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx));
+            if let Err(e) = make(D3D_DRIVER_TYPE_HARDWARE) { // нет драйвера видеокарты — рисует процессор, но виджеты есть
+                crate::log::line(&format!("видеокарта не отвечает ({e}) — рисую процессором"));
+                make(D3D_DRIVER_TYPE_WARP)?;
+            }
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
             let dd: IDXGIDevice = dev.cast()?;
             let d2f: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -201,7 +218,7 @@ impl Gpu {
             ctx.PSSetSamplers(0, Some(&[sam.clone()]));
             Ok(Gpu { dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, dcomp: DCompositionCreateDevice(&dd)?, dev, ctx, d2, d2p, d2f,
                      vs: vs.unwrap(), down: down.unwrap(), blur: blur.unwrap(), glass: glass.unwrap(), warp: warp.unwrap(), cb: cb.unwrap(), sam: sam.unwrap(),
-                     small: None, raw: None, cap: None, slow: None, framed: std::env::var_os("LIQUID_SLOW").is_some(), looks: (0, None), tried: None, frames: 0, full: None, keep: false })
+                     small: None, raw: None, cap: None, slow: None, framed: std::env::var_os("LIQUID_SLOW").is_some(), looks: (0, None), stand: (0, 0), asked: None, fails: 0, looked: std::cell::Cell::new(Instant::now()), tried: None, frames: 0, full: None, keep: false })
         }
     }
 
@@ -238,8 +255,9 @@ impl Gpu {
     // ---------- рабочий стол ----------
 
     fn start_capture(&mut self) -> Result<()> {
+        if std::env::var_os("LIQUID_BLIND").is_some() { return Err(E_FAIL.into()); }
         unsafe {
-            let hwnd = FindWindowW(w!("Progman"), None)?;
+            let hwnd = crate::win::backdrop().ok_or_else(|| Error::from(E_FAIL))?;
             let ins: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
             let item: GraphicsCaptureItem = ins.CreateForWindow(hwnd)?;
             let size = item.Size()?;
@@ -265,10 +283,42 @@ impl Gpu {
     }
 
     /// Где левый верх снимка на экране.
-    pub fn origin(&self) -> (i32, i32) { self.cap.as_ref().map(|c| c.origin).or(self.slow.as_ref().map(|c| c.origin)).unwrap_or_default() }
+    pub fn origin(&self) -> (i32, i32) { self.cap.as_ref().map(|c| c.origin).or(self.slow.as_ref().map(|c| c.origin)).unwrap_or(self.stand) }
 
     /// Свежий кадр рабочего стола -> размытая копия. true — картинка новая. mons — мониторы (экранные координаты).
     pub fn desktop(&mut self, mons: &[RECT], sigma: f32, again: bool) -> bool {
+        if self.live(mons, sigma, again) { return true; }
+        if self.raw.is_some() { return false; }
+        // Снимка всё нет, а без фона виджет не рисуется совсем: подставляем файл обоев, живой снимок его потом сменит
+        if self.asked.get_or_insert_with(Instant::now).elapsed().as_millis() < 700 { return false; }
+        crate::log::line("стол: снимка нет — беру файл обоев");
+        match self.stand_in(mons, sigma) { Ok(()) => true, Err(e) => { crate::log::line(&format!("стол: обои не подставились: {e}")); self.asked = None; false } }
+    }
+    fn stand_in(&mut self, mons: &[RECT], sigma: f32) -> Result<()> {
+        let all = mons.iter().fold(None, |a: Option<RECT>, m| Some(a.map_or(*m, |a| RECT { left: a.left.min(m.left), top: a.top.min(m.top), right: a.right.max(m.right), bottom: a.bottom.max(m.bottom) }))).ok_or_else(|| Error::from(E_FAIL))?;
+        // рабочий цвет стола — если обоев нет вовсе
+        let c = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_BACKGROUND) }.to_le_bytes();
+        let p = crate::skins::wallpaper_path().and_then(|p| crate::pic::file(&p, 2048)).filter(|p| p.w > 0 && p.h > 0).unwrap_or(crate::paint::Pic { w: 1, h: 1, px: vec![c[2], c[1], c[0], 255] });
+        let (w, h) = ((all.right - all.left) as usize, (all.bottom - all.top) as usize);
+        let mut px = vec![0u8; w * h * 4];
+        for m in mons {
+            let (mw, mh) = ((m.right - m.left) as f32, (m.bottom - m.top) as f32);
+            let k = (mw / p.w as f32).max(mh / p.h as f32); // заполняют экран, лишнее обрезано поровну
+            let (ox, oy) = ((p.w as f32 * k - mw) / 2.0, (p.h as f32 * k - mh) / 2.0);
+            for y in 0..mh as usize {
+                let sy = (((y as f32 + oy) / k) as usize).min(p.h as usize - 1) * p.w as usize;
+                let at = ((y + (m.top - all.top) as usize) * w + (m.left - all.left) as usize) * 4;
+                for x in 0..mw as usize {
+                    let s = (sy + (((x as f32 + ox) / k) as usize).min(p.w as usize - 1)) * 4;
+                    px[at + x * 4..at + x * 4 + 4].copy_from_slice(&[p.px[s], p.px[s + 1], p.px[s + 2], 255]);
+                }
+            }
+        }
+        self.stand = (all.left, all.top);
+        unsafe { let t = self.upload(&crate::paint::Pic { w: w as u32, h: h as u32, px })?; self.shrink_tex(&t, mons, self.stand)?; self.blur(mons, self.stand, sigma); }
+        Ok(())
+    }
+    fn live(&mut self, mons: &[RECT], sigma: f32, again: bool) -> bool {
         if self.framed { return self.desktop_slow(mons, sigma, again); }
         // рамка всё-таки нарисовалась? Смотрим на край экрана несколько раз после запуска
         if let (n, Some(t)) = self.looks { if Instant::now() >= t && self.cap.is_some() {
@@ -283,12 +333,19 @@ impl Gpu {
             if let Some(c) = &self.cap {
                 let mut r = RECT::default();
                 let ok = GetWindowRect(c.hwnd, &mut r).is_ok(); // проводник перезапустили или сменился экран
-                if !ok || (r.left, r.top) != c.origin || (r.right - r.left, r.bottom - r.top) != c.size { self.cap = None; }
+                if !ok || self.moved(c.hwnd) || (r.left, r.top) != c.origin || (r.right - r.left, r.bottom - r.top) != c.size { self.cap = None; }
             }
             if self.cap.is_none() {
                 if self.tried.is_some_and(|t| t.elapsed().as_secs() < 2) { return false; }
                 self.tried = Some(std::time::Instant::now());
-                if let Err(e) = self.start_capture() { eprintln!("захват стола: {e}"); return false; }
+                if let Err(e) = self.start_capture() {
+                    crate::log::line(&format!("стол: захват не начался: {e}"));
+                    self.fails += 1;
+                    // Windows 10 окно стола захватывать может и не дать — сразу запасной способ; на 11 это бывает, пока перезапускается Проводник
+                    if self.fails >= 3 || crate::sys::build() < 22000 { crate::log::line("стол: снимаю запасным способом"); self.framed = true; return self.desktop_slow(mons, sigma, again); }
+                    return false;
+                }
+                self.fails = 0;
             }
             let Some(cap) = self.cap.as_ref() else { return false }; // рамку не убрать: дальше запасным способом
             let (o, mut last) = (cap.origin, None);
@@ -297,7 +354,7 @@ impl Gpu {
             }
             let fresh = last.is_some();
             if let Some(f) = last {
-                if let Err(e) = self.shrink(&f, mons, o) { eprintln!("кадр стола: {e}"); }
+                if let Err(e) = self.shrink(&f, mons, o) { crate::log::line(&format!("кадр стола: {e}")); }
                 let _ = f.Close();
                 self.frames += 1;
             }
@@ -305,10 +362,16 @@ impl Gpu {
             false
         }
     }
+    /// Обои теперь в другом окне (включили или выключили живые)? Смотрим раз в секунду.
+    fn moved(&self, h: HWND) -> bool {
+        if self.looked.get().elapsed().as_millis() < 1000 { return false; }
+        self.looked.set(Instant::now());
+        crate::win::backdrop().is_some_and(|b| b != h)
+    }
     fn desktop_slow(&mut self, mons: &[RECT], sigma: f32, again: bool) -> bool {
         if let Some(c) = &self.slow {
             let r = crate::win::rect(HWND(c.hwnd as *mut _));
-            if ((r.left, r.top), (r.right - r.left, r.bottom - r.top)) != (c.origin, c.size) && c.at.elapsed().as_secs() >= 2 { self.slow = None; }
+            if ((r.left, r.top), (r.right - r.left, r.bottom - r.top)) != (c.origin, c.size) && c.at.elapsed().as_secs() >= 2 || self.moved(HWND(c.hwnd as *mut _)) { self.slow = None; }
         }
         if self.slow.is_none() { self.slow = Slow::new(); }
         let Some(c) = &self.slow else { return false };
@@ -318,7 +381,7 @@ impl Gpu {
         unsafe {
             if let Some(p) = pic {
                 let r = self.upload(&p).and_then(|t| self.shrink_tex(&t, mons, o));
-                if let Err(e) = r { eprintln!("кадр стола: {e}"); }
+                if let Err(e) = r { crate::log::line(&format!("кадр стола: {e}")); }
                 self.frames += 1;
             }
             if (fresh || again) && self.raw.is_some() { self.blur(mons, o, sigma); return true; }
@@ -554,6 +617,23 @@ impl Gpu {
     }
     /// Забыть захват стола — следующий кадр начнёт заново.
     pub fn recapture(&mut self) { self.cap = None; self.tried = None; }
+    /// Есть ли картинка стола, на которой рисуется стекло.
+    pub fn has_desk(&self) -> bool { self.small.is_some() }
+    /// Откуда она — для журнала.
+    pub fn about_desk(&self) -> String {
+        let how = if self.framed { "запасной снимок" } else if self.cap.is_some() { "захват Windows" } else { "захват не идёт" };
+        format!("{how}, {}", if self.frames > 0 { "кадры есть" } else if self.raw.is_some() { "кадров нет, стоит файл обоев" } else { "картинки НЕТ" })
+    }
+    /// На какой видеокарте рисуем — для журнала.
+    pub fn about(&self) -> String {
+        unsafe {
+            let level = self.dev.GetFeatureLevel().0;
+            let Ok(a) = self.dev.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()) else { return format!("уровень {level:#x}") };
+            let name = a.GetDesc().map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string()).unwrap_or_default();
+            let v = a.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
+            format!("{name}, драйвер {}.{}.{}.{}, уровень {level:#x}", v >> 48, v >> 32 & 0xffff, v >> 16 & 0xffff, v & 0xffff)
+        }
+    }
     pub fn flush(&self) { unsafe { self.ctx.Flush() } }
     pub fn lost(&self) -> bool { unsafe { self.dev.GetDeviceRemovedReason().is_err() } }
 }
@@ -608,6 +688,20 @@ fn mon(m: &RECT, o: (i32, i32)) -> [f32; 4] {
 #[cfg(test)]
 mod border_test {
     use super::*;
+    /// Стол не снимается никак (так бывает на Windows 10): виджеты всё равно получают фон, а не остаются невидимыми.
+    #[test]
+    fn blind_desktop() {
+        unsafe { let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED); }
+        std::env::set_var("LIQUID_BLIND", "1");
+        let mut g = Gpu::new().unwrap();
+        let mons = [RECT { left: -400, top: 0, right: 0, bottom: 300 }, RECT { left: 0, top: 0, right: 800, bottom: 600 }];
+        let (t, mut n) = (Instant::now(), 0);
+        while t.elapsed().as_millis() < 1500 { if g.desktop(&mons, 8.0, false) { n += 1; } std::thread::sleep(Duration::from_millis(20)); }
+        std::env::remove_var("LIQUID_BLIND");
+        assert_eq!(n, 1);
+        assert!(g.small.is_some() && g.fails == 1);
+        assert_eq!(g.origin(), (-400, 0));
+    }
     #[test]
     fn sees_yellow() {
         let row = |c: [u8; 4]| c.repeat(200);

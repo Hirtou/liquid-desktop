@@ -147,6 +147,8 @@ pub fn copy(base: &str, n: u32) -> Option<Box<dyn Widget>> {
 pub use crate::time::*;
 /// Случайное число 0..n.
 pub fn rand(n: usize) -> usize {
+    // съёмка: случайность каждый раз одна и та же
+    #[cfg(feature = "film")] { static X: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x9E3779B97F4A7C15); let o = std::sync::atomic::Ordering::Relaxed; let mut x = X.load(o); x ^= x << 13; x ^= x >> 7; x ^= x << 17; X.store(x, o); if true { return (x >> 11) as usize % n.max(1); } }
     use std::hash::{BuildHasher, Hasher};
     std::collections::hash_map::RandomState::new().build_hasher().finish() as usize % n.max(1)
 }
