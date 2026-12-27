@@ -40,8 +40,7 @@ Like the project? [Support the author on Boosty](https://boosty.to/liquiddesktop
 
 ## English
 
-Liquid Desktop is one small open-source program written in Rust (source — [`rust`](rust)). Up to 0.5.4 it was two
-Python apps; their source stays in `desktop-widgets` and `dynamic-island`. Inside there are:
+Liquid Desktop is one small open-source program written in Rust (source — [`rust`](rust)). Inside there are:
 
 - **Desktop Widgets** — 34 widgets with live liquid glass:
   clock, weather clock, analog clock, weather, air quality, calendar, world clock, sun, moon, progress of the
@@ -69,7 +68,7 @@ Python apps; their source stays in `desktop-widgets` and `dynamic-island`. Insid
   error; your user name and paths are removed); **Game mode** pauses the widgets while a game or video is full
   screen; updates install in one click from the tray.
 
-### Quick start — no Python needed
+### Quick start
 
 1. Open [**Releases**](https://github.com/Hirtou/liquid-desktop/releases/latest) and download **`LiquidDesktop-setup.exe`** (~4 MB).
 2. Run it. No admin rights needed: it installs into your user folder and adds **Liquid Desktop** to the Start menu.
@@ -86,9 +85,6 @@ double-click **`Start widgets.bat`** / **`Start Dynamic Island.bat`**. To remove
 ### Build from source
 
 Windows 10 or 11 and [Rust](https://rustup.rs): `cd rust`, then `cargo build --release`. Details — [rust/README.md](rust/README.md).
-
-The old Python version still runs from source: open `desktop-widgets` or `dynamic-island` and double-click `run.bat`
-(needs [Python 3.12](https://www.python.org/downloads/)). It no longer gets new features.
 
 ### Where things are
 
@@ -114,17 +110,11 @@ Your settings are saved next to the program (`config.json` in each folder and `s
 
 - Windows only. The GPU widget reads NVIDIA cards from the driver, AMD Radeon and Intel through Windows itself
   (temperature shows up when the driver reports it; integrated graphics often does not).
-- Community mods written in Python don't run in the Rust version; Jelly, Block Blast and Flappy Bird are built in.
+- Community mods made for 0.5.4 and older don't run in newer versions; Jelly, Block Blast and Flappy Bird are built in.
 - Checked on Windows 11 and on a clean Windows 10 22H2. If you see a yellow line at the edge of the screen in 0.5.6 or newer, tell us.
 - The island is shown on the main monitor only.
 - The island hides itself from screen capture to see what's under the glass; for screenshots
   it shows up automatically on PrtSc / Win+Shift+S.
-
-### Building the installer and the portable zip
-
-`py -3.12 rust\release\build.py` (needs Rust, Python 3.12 and [Inno Setup 6](https://jrsoftware.org/isinfo.php):
-`winget install JRSoftware.InnoSetup`) → `rust\release\build`: the installer, the zip and `version.json`
-(upload all three to the release — the installed app compares `version.json` to offer updates).
 
 ### License
 
@@ -135,8 +125,7 @@ Author: [Hirtou](https://github.com/Hirtou). If you share a copy or your own ver
 
 ## Русский
 
-Liquid Desktop — небольшая программа с открытым исходным кодом на Rust (исходники — [`rust`](rust)). До 0.5.4 это были
-две программы на Python, их исходники остаются в `desktop-widgets` и `dynamic-island`. Внутри:
+Liquid Desktop — небольшая программа с открытым исходным кодом на Rust (исходники — [`rust`](rust)). Внутри:
 
 - **Виджеты** — 34 виджета с живым жидким стеклом:
   часы, метеочасы, циферблат, погода, воздух, календарь, мировое время, солнце, луна, прогресс дня/недели/месяца,
@@ -165,7 +154,7 @@ Liquid Desktop — небольшая программа с открытым и�
   ошибка; имя пользователя и пути убираются); **игровой режим** ставит виджеты на паузу, пока игра или видео на весь
   экран; обновления ставятся в один клик из трея.
 
-### Быстрый старт — Python не нужен
+### Быстрый старт
 
 1. Открой [**Releases**](https://github.com/Hirtou/liquid-desktop/releases/latest) и скачай **`LiquidDesktop-setup.exe`** (~4 МБ).
 2. Запусти его. Права администратора не нужны: ставится в папку пользователя, в «Пуске» появится **Liquid Desktop**.
@@ -182,9 +171,6 @@ Liquid Desktop — небольшая программа с открытым и�
 ### Сборка из исходников
 
 Windows 10 или 11 и [Rust](https://rustup.rs): `cd rust`, потом `cargo build --release`. Подробнее — [rust/README.md](rust/README.md).
-
-Старая версия на Python по-прежнему запускается из исходников: открой `desktop-widgets` или `dynamic-island` и дважды щёлкни
-`run.bat` (нужен [Python 3.12](https://www.python.org/downloads/)). Нового в ней больше не будет.
 
 ### Что где
 
@@ -210,7 +196,7 @@ Windows 10 или 11 и [Rust](https://rustup.rs): `cd rust`, потом `cargo 
 
 - Только Windows. Виджет «Видеокарта»: NVIDIA — напрямую из драйвера, AMD Radeon и Intel — средствами самой Windows
   (температура есть, когда её отдаёт драйвер; у встроенной графики её часто нет).
-- Моды сообщества на Python в версии на Rust не работают; Желе, Блокбаст и Flappy Bird встроены.
+- Моды сообщества для 0.5.4 и старше в новых версиях не работают; Желе, Блокбаст и Flappy Bird встроены.
 - Проверено на Windows 11 и на чистой Windows 10 22H2. Если в 0.5.6 или новее видна жёлтая полоса у края экрана, напиши нам.
 - Остров показывается только на главном мониторе.
 - Остров прячется от захвата экрана, чтобы видеть, что под стеклом; на скриншотах он появляется
