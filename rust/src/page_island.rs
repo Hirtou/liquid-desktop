@@ -12,6 +12,7 @@ const EVENTS: [(&str, &str, &str, &str); 5] = [
     ("layout_toast", "Раскладка", "Когда меняешь язык ввода", "Короткое «RU · Русский», когда меняешь язык ввода."),
 ];
 const ABOUT: &str = "Остров показывает, чем занят помощник: думает, правит файл, ждёт твоего ответа. Хук передаёт только это — без текста разговора и содержимого файлов.";
+const HOW: &str = "Остров берёт их из уведомлений Windows. Telegram туда сам не пишет — включи в нём: Настройки → Уведомления и звуки → Использовать уведомления Windows. В Discord: Настройки → Уведомления → Включить уведомления на рабочем столе.";
 const LOOK: [(&str, f64); 3] = [("blur", 6.0), ("haze", 50.0), ("fill", 62.0)];
 #[derive(Default)]
 pub struct IslandPage {
@@ -67,7 +68,7 @@ impl IslandPage {
     }
     fn item(&mut self, u: &mut Ui, p: &Paint, x: f32, y: f32, key: &str, t: &str, sub: &str, on: bool, live: bool, tip: &str) -> bool {
         let i = id(key) ^ id("isl");
-        let z = row(u, p, i, x, y, 262.0, Row { now: self.sel == key, ..Row::new(t, "") }, |p, q| tile_of(p, key, q));
+        let z = row(u, p, i, x, y, 262.0, Row { now: self.sel == key, h: Some(52.0), ..Row::new(t, "") }, |p, q| tile_of(p, key, q));
         // подпись короче строки: справа тумблер
         if u.visible(r(x, y, 262.0, 52.0)) { let _ = sub; }
         u.hint(i, z, tip);
@@ -94,7 +95,8 @@ impl IslandPage {
             for (k, t, s, tip) in EVENTS {
                 let on = self.flag(k, true);
                 let tip = app.st.tr(tip);
-                if go(self, u, y, k, app.st.tr(t), app.st.tr(s), on, true, tip.clone(), tip, None) { self.put(app, k, (!on).into()); }
+                let about = if k == "notifications" { format!("{tip} {}", app.st.tr(HOW)) } else { tip.clone() };
+                if go(self, u, y, k, app.st.tr(t), app.st.tr(s), on, true, tip, about, None) { self.put(app, k, (!on).into()); }
                 y += 54.0;
             }
             y = group(p, a.x, y, &app.st.tr("AI-помощники"));

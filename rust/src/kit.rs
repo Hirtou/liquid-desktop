@@ -14,11 +14,11 @@ pub fn three(u: &Ui, p: &Paint, b: R, opts: f32) -> Cols {
 pub fn bright(p: &Paint, k: f32) -> Col { if p.dark { lighter(p.accent, k) } else { p.accent } }
 /// Подпись группы в списке; возвращает низ.
 pub fn group(p: &Paint, x: f32, y: f32, t: &str) -> f32 { p.text(r(x + 13.0, y + 10.0, 240.0, 16.0), t, p.dim, 12.0, Font::Semi, Al::Left); y + 32.0 }
-pub struct Row<'a> { pub title: &'a str, pub sub: &'a str, pub trail: &'a str, pub on: bool, pub now: bool }
-impl<'a> Row<'a> { pub fn new(title: &'a str, sub: &'a str) -> Row<'a> { Row { title, sub, trail: "", on: false, now: false } } }
+pub struct Row<'a> { pub title: &'a str, pub sub: &'a str, pub trail: &'a str, pub on: bool, pub now: bool, /** высота, если подпись рисует сам хозяин */ pub h: Option<f32> }
+impl<'a> Row<'a> { pub fn new(title: &'a str, sub: &'a str) -> Row<'a> { Row { title, sub, trail: "", on: false, now: false, h: None } } }
 pub fn row_h(sub: &str) -> f32 { if sub.is_empty() { 40.0 } else { 52.0 } }
 pub fn row(u: &mut Ui, p: &Paint, id: u64, x: f32, y: f32, w: f32, o: Row, icon: impl FnOnce(&Paint, R)) -> Zone {
-    let h = row_h(o.sub);
+    let h = o.h.unwrap_or_else(|| row_h(o.sub));
     let q = r(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
     let z = u.zone(id, r(x, y, w, h));
     if !u.visible(q) { return z; }

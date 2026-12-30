@@ -74,12 +74,12 @@ pub fn weather(p: &Paint, kind: &str, x: f32, y: f32, size: f32) {
     });
 }
 
-const TILES: [(&str, u32, u32); 38] = [
+const TILES: [(&str, u32, u32); 39] = [
     ("meteoclock", 0x3B4152, 0x1E2230), ("clock", 0x5B8CFF, 0x2F5BEA), ("analog", 0xF2F4F8, 0xC9D0DC), ("system", 0x36C08E, 0x159A6B), ("notes", 0xFFD25E, 0xF5A623),
     ("weather", 0x5AB8FF, 0x2C7BEA), ("calendar", 0xFFFFFF, 0xE7EAF0), ("network", 0x8A6CFF, 0x5B3FE0), ("photo", 0xFF8A7A, 0xE5486B), ("gif", 0xB58CFF, 0x6D3FE0),
     ("folder", 0x5AC8FA, 0x2F7BEA), ("timer", 0xFF8F5A, 0xF2542D), ("todo", 0x4CD3A5, 0x1FA37A), ("worldclock", 0x3EC7E0, 0x1F86C9), ("sun", 0xFFB547, 0xFF7A2F),
     ("currency", 0x5ED39B, 0x22A06B), ("player", 0x2A2D36, 0x121318), ("claude", 0xF4EEE6, 0xE6DCCF), ("countdown", 0xFF8A5C, 0xE5486B), ("water", 0x36D1FF, 0x2F6BFF),
-    ("gpu", 0x8BD12F, 0x4F8A10), ("ping", 0x5AB8FF, 0x2C7BEA), ("focus", 0xFF8A7A, 0xE5486B), ("moon", 0x3B4152, 0x1E2230), ("quick", 0xFFC93C, 0xF5A623),
+    ("gpu", 0x8BD12F, 0x4F8A10), ("ping", 0x5AB8FF, 0x2C7BEA), ("battery", 0x5EE08A, 0x1FA34A), ("focus", 0xFF8A7A, 0xE5486B), ("moon", 0x3B4152, 0x1E2230), ("quick", 0xFFC93C, 0xF5A623),
     ("tools", 0x4A5366, 0x1F2430), ("visualizer", 0xC084FC, 0x5B3FD6), ("lyrics", 0x2A2D36, 0x121318), ("progress", 0xFFC93C, 0xF2842D), ("stopwatch", 0xFF6B6B, 0xD92D4A),
     ("calc", 0x4B5263, 0x262A36), ("processes", 0x60A5FA, 0x2F5BEA), ("clipboard", 0xA78BFA, 0x6D4AE8), ("habits", 0x4ADE80, 0x159A6B), ("air", 0x7DD3FC, 0x2AA3C9),
     ("volume", 0x7C5CFF, 0x4338CA), ("dice", 0xF87171, 0xC92A3E), ("breathe", 0x2DD4BF, 0x0E8F83),
@@ -165,6 +165,11 @@ fn glyph(p: &Paint, name: &str) {
             for i in 0..3 { let o = 34.0 + i as f32 * 16.0; ln((o, 18.0), (o, 28.0), W, 5.0); ln((o, 72.0), (o, 82.0), W, 5.0); ln((18.0, o), (28.0, o), W, 5.0); ln((72.0, o), (82.0, o), W, 5.0); }
             bx(28.0, 28.0, 44.0, 44.0, 8.0, W);
             bx(40.0, 40.0, 20.0, 20.0, 4.0, rgb(0x4F8A10));
+        }
+        "battery" => {
+            p.frame(r(22.0, 34.0, 50.0, 32.0), 9.0, W, 5.0);
+            bx(75.0, 43.0, 5.0, 14.0, 2.5, W);
+            bx(29.0, 41.0, 24.0, 18.0, 4.0, W);
         }
         "ping" => for (i, h) in [18.0, 32.0, 46.0, 60.0].into_iter().enumerate() { bx(22.0 + i as f32 * 15.0, 78.0 - h, 10.0, h, 3.0, W); },
         "focus" => {

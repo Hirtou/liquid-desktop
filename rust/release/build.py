@@ -12,7 +12,7 @@ EXE = os.path.join(ROOT, r"target\public\release\liquid-desktop.exe")
 if "--no-cargo" not in sys.argv:
     env = dict(os.environ, PATH=os.path.join(HOME, r".cargo\bin") + ";" + os.environ["PATH"])
     # пути этого компьютера в программу не попадают
-    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([f"--remap-path-prefix={HOME}=~", f"--remap-path-prefix={ROOT}=src", "-Cstrip=symbols"])
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([f"--remap-path-prefix={HOME}=~", f"--remap-path-prefix={ROOT}=src", "-Cstrip=symbols", "-Clink-arg=-Wl,-Map=" + os.path.join(ROOT, r"target\public\liquid-desktop.map")])  # карта функций остаётся у нас: по ней читаем адреса из записи о вылете
     subprocess.run([os.path.join(HOME, r".cargo\bin\cargo.exe"), "build", "--release", "--features", "public", "--bin", "liquid-desktop", "--target-dir", os.path.join(ROOT, r"target\public")], cwd=ROOT, env=env, check=True)
 
 os.makedirs(OUT, exist_ok=True)  # сама папка остаётся: её может держать открытая песочница

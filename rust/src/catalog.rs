@@ -7,13 +7,13 @@ const GROUPS: [(&str, &[&str]); 6] = [
     ("Время", &["meteoclock", "analog", "clock", "worldclock", "calendar", "progress", "countdown", "timer", "stopwatch", "sun", "moon"]),
     ("Музыка", &["player", "lyrics", "visualizer", "volume"]),
     ("Погода", &["weather", "air"]),
-    ("Система", &["system", "processes", "network", "gpu", "ping", "claude", "clipboard", "calc", "currency", "quick", "tools"]),
+    ("Система", &["system", "processes", "network", "gpu", "ping", "battery", "claude", "clipboard", "calc", "currency", "quick", "tools"]),
     ("Дела и здоровье", &["water", "habits", "todo", "notes", "focus", "breathe", "dice"]),
     ("Фото и папки", &["photo", "gif", "folder"]),
 ];
 /// Порядок виджетов «как задумано» — для строки «Сейчас на рабочем столе».
 const ORDER: &[&str] = &["claude", "player", "lyrics", "visualizer", "meteoclock", "analog", "clock", "worldclock", "weather", "air", "sun", "calendar", "progress", "countdown", "timer", "stopwatch", "water", "habits", "todo",
-    "notes", "clipboard", "calc", "system", "processes", "network", "gpu", "ping", "volume", "currency", "photo", "gif", "folder", "focus", "breathe", "dice", "moon", "quick", "tools"];
+    "notes", "clipboard", "calc", "system", "processes", "network", "gpu", "ping", "battery", "volume", "currency", "photo", "gif", "folder", "focus", "breathe", "dice", "moon", "quick", "tools"];
 const SECTIONS: [(&str, &str, &str); 6] = [
     ("widgets", "Виджеты", "Liquid Acrylic · виджет таскается мышью, правый клик по нему — меню"),
     ("island", "Остров", "Динамический остров вверху экрана: вид, стекло и что на нём показывать"),
@@ -456,7 +456,7 @@ impl Catalog {
     }
     fn set_start(&mut self, u: &mut Ui, p: &Paint, app: &mut App, q: R) -> f32 {
         let auto = autostart::state();
-        let sub = if auto == Some(false) { "Сейчас с Windows запускается версия на Python" } else { "Тихо, значком в трее" };
+        let sub = if auto == Some(false) { "Сейчас с Windows запускается старая версия" } else { "Тихо, значком в трее" };
         let (s, y) = u.row(p, q, &app.st.tr("Запускать с Windows"), &app.st.tr(sub), &app.st.tr("Виджеты сами запускаются при входе в Windows — тихо, значком в трее."), 52.0, 30.0);
         if u.switch(p, id("autostart"), s.x, s.y, auto == Some(true), true) { autostart::set(auto != Some(true)); u.live = true; }
         Self::flag_row(u, p, app, r(q.x, y, q.w, 0.0), "game_pause", true, "Игровой режим", "Пока открыта игра или видео на весь экран, виджеты замирают на всех мониторах:\nне рисуют, не снимают стекло и не опрашивают датчики, пинг и плеер.\nЗакрыл или свернул игру — сразу оживают со свежими данными.\nВыкл — замирают только виджеты на мониторе с игрой, на втором видны пинг и температура.", "В игре и видео на весь экран виджеты замирают").0
@@ -508,7 +508,7 @@ impl Catalog {
 }
 thread_local! { static SLIDE: Cell<bool> = const { Cell::new(false) }; }
 /// У кого двойной клик что-то открывает.
-const DOUBLE: &[&str] = &["analog", "claude", "clock", "currency", "gpu", "lyrics", "meteoclock", "network", "ping", "player", "processes", "system", "volume", "weather", "worldclock"];
+const DOUBLE: &[&str] = &["analog", "battery", "claude", "clock", "currency", "gpu", "lyrics", "meteoclock", "network", "ping", "player", "processes", "system", "volume", "weather", "worldclock"];
 /// «Тема» для всех виджетов, копий и окон.
 pub fn theme_all(app: &mut App, t: &str) {
     app.st.set("app", "theme", t.into());

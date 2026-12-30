@@ -41,7 +41,9 @@ pub fn start(about: &str) {
         if p.exists() { let _ = std::fs::remove_file(&was); }
         let _ = std::fs::remove_file(was.with_extension("old.log"));
     }
+    let cut = std::fs::read(&p).is_ok_and(|b| crate::crash::cut(&String::from_utf8_lossy(&b)));
     add(&p, &format!("\n=== {} · запуск: {} ===\n{}\n", stamp(), if island() { "остров" } else { "виджеты" }, about.trim_end()));
+    if cut { crate::crash::past(); }
 }
 /// Паника — в журнал, с местом.
 pub fn hook() { std::panic::set_hook(Box::new(|i| line(&format!("сбой: {i}")))); }

@@ -3,9 +3,11 @@
 #![windows_subsystem = "windows"]
 mod ask;
 mod audio;
+mod battery;
 mod bg;
 mod comet;
 mod config;
+mod crash;
 mod diag;
 mod spotify;
 mod spectrum;
@@ -295,12 +297,19 @@ fn main() {
         log::line(&format!("программа НЕ ЗАПУСТИЛАСЬ: {e}"));
         std::process::exit(1);
     }
+    // Всё уже сохранено. Обычный выход освобождал бы картинки, когда Direct3D уже выгружен, — сбой 0x87a на закрытии
+    use std::io::Write;
+    let _ = (std::io::stdout().flush(), std::io::stderr().flush());
+    unsafe { let _ = TerminateProcess(GetCurrentProcess(), 0); }
 }
 fn go() -> windows::core::Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         log::hook();
+        crash::hook();
+        #[cfg(not(feature = "public"))]
+        crash::test();
         let arg = |n: &str| std::env::args().skip_while(|a| a != n).nth(1);
         let (shot, bench) = (arg("--shot"), arg("--bench").and_then(|v| v.parse().ok()));
         if let Some(a) = arg("--hook") { let e: Vec<String> = std::env::args().collect(); agents::hook(&a, e.last().map(|s| s.as_str()).unwrap_or("")); return Ok(()); }
@@ -333,6 +342,7 @@ fn go() -> windows::core::Result<()> {
         log::line(&format!("включены: {}", { let on: Vec<&str> = v.iter().map(|w| w.key()).filter(|k| app.st.flag(k, "visible", widgets::base_of(k) != *k) && !off.contains(k)).collect(); if on.is_empty() { "ни одного".into() } else { on.join(", ") } }));
         if !off.is_empty() { log::line(&format!("включены, но их мод выключен: {}", off.join(", "))); }
         for w in v { if app.st.flag(w.key(), "visible", widgets::base_of(w.key()) != w.key()) && page_mods::enabled(&app.st, w.key()) { app.show(w); } else { app.hidden.push(w); } }
+        crash::step("запуск", "");
         ipc::listen(ipc::WIDGETS);
         autostart::adopt();
         agents::adopt();

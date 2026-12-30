@@ -269,7 +269,11 @@ impl App {
                     else if a.key == "app" { crate::catalog::answer(self, a.id, a.text); }
                     else if let Some(w) = self.hidden.iter_mut().find(|w| w.key() == a.key) { w.answer(a.id, a.text, &mut self.st); }
                 }
-                for w in &mut self.wins { if w.w.woke(&mut self.st) { w.dirty = true; } }
+                for i in 0..self.wins.len() {
+                    if !self.wins[i].w.woke(&mut self.st) { continue; }
+                    self.wins[i].dirty = true;
+                    if self.wins[i].w.size(&self.st) != self.wins[i].size { self.refit(i); } // устройств стало больше или меньше
+                }
                 for w in &mut self.hidden { w.woke(&mut self.st); } // его могут показывать в каталоге
                 for p in &mut self.panes { p.dirty = true; }
                 crate::update::woke(self);
@@ -561,6 +565,7 @@ impl App {
     }
     pub fn show(&mut self, w: Box<dyn Widget>) {
         let key = w.key();
+        crate::crash::step("создаю виджет", key);
         if let Err(e) = self.add(w, true) { log::line(&format!("виджет {key}: НЕ СОЗДАЛСЯ: {e}")); return; }
         if let Some(w) = self.wins.last() { let c = w.card(); log::line(&format!("виджет {key}: создан, {}x{} @{},{}, масштаб {}", c.right - c.left, c.bottom - c.top, c.left, c.top, w.scale)); }
         if let Some(w) = self.wins.last_mut() { w.w.seen(true); }
@@ -642,6 +647,7 @@ impl App {
         }
         let o = self.g.origin();
         for w in &mut self.wins {
+            crate::crash::step("кадр виджета", w.w.key());
             if w.covered && w.born.is_none() && w.log.frames > 0 || !(fresh || w.dirty || w.stale || w.bent) { continue; }
             let glass = fresh || w.dirty || w.stale;
             Self::judge(w, &self.g, &self.st, &self.look, fresh, o);
@@ -761,19 +767,24 @@ impl App {
         next.saturating_duration_since(now).as_micros().div_ceil(1000) as u32
     }
     pub fn turn(&mut self) {
+        crate::crash::step("события", "");
         while let Some((h, m, w, l)) = win::next_event() { self.event(h, m, w, l); if self.quit { return; } }
         let hz = if self.boost() { 60.0 } else { self.st.num("app", "glass_hz").unwrap_or(30.0).clamp(5.0, 60.0) };
         let step = Duration::from_secs_f64(1.0 / hz);
         let now = Instant::now();
-        if now >= self.clock.1 { self.check(); self.clock.1 = now + Duration::from_millis(250); crate::update::tick(self); crate::island_link::watch(self); crate::diag::tick(self); }
+        if now >= self.clock.1 { crate::crash::step("проверка раз в четверть секунды", ""); self.check(); self.clock.1 = now + Duration::from_millis(250); crate::update::tick(self); crate::island_link::watch(self); crate::diag::tick(self); }
         let g = now >= self.clock.0 && (!self.game || !self.g.has_desk()); // без картинки стола виджет не появится вовсе — первую берём и в игре
         if g { self.clock.0 += step; if now > self.clock.0 { self.clock.0 = now + step; } } // копим срок, а не «от сейчас»: иначе 30 кадров превращаются в 21
+        crate::crash::step("снег", "");
         self.jellies();
         let mut sky = std::mem::take(&mut self.snow);
         sky.step(&self.g, &mut self.wins);
         self.snow = sky;
+        crate::crash::step("кадр виджетов", "");
         self.frame(g);
+        crate::crash::step("рисую окна программы", "");
         self.draw_panes();
+        crate::crash::step("команды", "");
         self.tips();
         self.commands();
         if g && self.g.lost() { // драйвер сбросил видеокарту — собрать всё заново

@@ -42,11 +42,11 @@ Like the project? [Support the author on Boosty](https://boosty.to/liquiddesktop
 
 Liquid Desktop is one small open-source program written in Rust (source — [`rust`](rust)). Inside there are:
 
-- **Desktop Widgets** — 34 widgets with live liquid glass:
+- **Desktop Widgets** — 35 widgets with live liquid glass:
   clock, weather clock, analog clock, weather, air quality, calendar, world clock, sun, moon, progress of the
   day/week/month, countdown, timer, stopwatch, pomodoro, breathing, water, habits, to-do, notes, clipboard,
   calculator, dice, photo, GIF, player and lyrics (Spotify, YouTube Music, Yandex Music), system, processes, network,
-  GPU (NVIDIA, AMD, Intel), ping, sound, currency, quick buttons, and **Claude** — a pixel pet that shows what
+  GPU (NVIDIA, AMD, Intel), ping, battery (mouse, headphones, gamepad), sound, currency, quick buttons, and **Claude** — a pixel pet that shows what
   Claude Code is doing right now (right click → **Connect to Claude Code** adds hooks to
   `~/.claude/settings.json`; a backup copy is saved next to it, and uninstalling removes the hooks).
 - **Dynamic Island** — a glass capsule at the top of the main screen. It appears only when
@@ -127,10 +127,10 @@ Author: [Hirtou](https://github.com/Hirtou). If you share a copy or your own ver
 
 Liquid Desktop — небольшая программа с открытым исходным кодом на Rust (исходники — [`rust`](rust)). Внутри:
 
-- **Виджеты** — 34 виджета с живым жидким стеклом:
+- **Виджеты** — 35 виджетов с живым жидким стеклом:
   часы, метеочасы, циферблат, погода, воздух, календарь, мировое время, солнце, луна, прогресс дня/недели/месяца,
   отсчёт, таймер, секундомер, помидор, дыхание, вода, привычки, дела, заметки, буфер, калькулятор, кубик, фото,
-  плеер и слова песни (Spotify, YouTube Music, Яндекс Музыка), система, процессы, сеть, видеокарта (NVIDIA, AMD, Intel), пинг, звук,
+  плеер и слова песни (Spotify, YouTube Music, Яндекс Музыка), система, процессы, сеть, видеокарта (NVIDIA, AMD, Intel), пинг, заряд (мышь, наушники, геймпад), звук,
   курсы валют, быстрые кнопки и **Клод** — пиксельный зверёк, который показывает, чем сейчас занят
   Claude Code (правый клик → **Подключить к Claude Code** добавляет хуки в `~/.claude/settings.json`;
   прежний файл сохраняется копией рядом, при удалении программы хуки убираются).

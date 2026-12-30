@@ -3,6 +3,7 @@ use crate::{config::Store, paint::Paint};
 use std::time::Duration;
 mod air;
 mod analog;
+mod battery;
 mod breathe;
 mod calc;
 mod calendar;
@@ -126,7 +127,7 @@ pub fn shape(w: &dyn Widget, st: &Store) -> String {
 }
 pub fn all() -> Vec<Box<dyn Widget>> {
     vec![
-        Box::new(clock::Clock::default()), Box::new(system::System::new()), Box::new(progress::Progress::default()), Box::new(ping::Ping::new()),
+        Box::new(clock::Clock::default()), Box::new(system::System::new()), Box::new(progress::Progress::default()), Box::new(ping::Ping::new()), Box::new(battery::Battery::default()),
         Box::new(timer::Timer::default()), Box::new(todo::Todo::default()), Box::new(clipboard::Clipboard::default()),
         Box::new(analog::Analog), Box::new(worldclock::World::default()), Box::new(calendar::Calendar::default()), Box::new(countdown::Countdown), Box::new(stopwatch::Stopwatch),
         Box::new(water::Water::default()), Box::new(habits::Habits::default()), Box::new(notes::Notes::default()), Box::new(calc::Calc::default()), Box::new(processes::Processes::default()),

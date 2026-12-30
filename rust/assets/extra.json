@@ -64,10 +64,10 @@
   "Пташка, що стрибає: 5 світів, перешкоди, скіни, звук і бонуси",
   "Pajarito que salta: 5 mundos, obstáculos, skins, sonido y poderes"
  ],
- "Моды сообщества написаны на Python — в этой версии работают только встроенные, их переписали вместе с программой.": [
-  "Community mods are written in Python; this version runs only the built-in ones, rewritten together with the app.",
-  "Моди спільноти написані на Python — у цій версії працюють лише вбудовані, їх переписали разом із програмою.",
-  "Los mods de la comunidad están en Python; esta versión solo ejecuta los integrados, reescritos junto con la app."
+ "Моды сообщества для 0.5.4 и старше здесь не работают — только встроенные, их переписали вместе с программой.": [
+  "Community mods made for 0.5.4 and older don't run here, only the built-in ones do, rewritten together with the app.",
+  "Моди спільноти для 0.5.4 і старших тут не працюють — лише вбудовані, їх переписали разом із програмою.",
+  "Los mods de la comunidad para 0.5.4 y anteriores no funcionan aquí, solo los integrados, reescritos junto con la app."
  ],
  "Встроен": [
   "Built-in",
@@ -84,10 +84,10 @@
   "Скасувати",
   "Cancelar"
  ],
- "Сейчас с Windows запускается версия на Python": [
-  "The Python version currently starts with Windows",
-  "Зараз із Windows запускається версія на Python",
-  "Ahora se inicia con Windows la versión en Python"
+ "Сейчас с Windows запускается старая версия": [
+  "An older version currently starts with Windows",
+  "Зараз із Windows запускається стара версія",
+  "Ahora se inicia con Windows una versión antigua"
  ],
  "Вкл — стекло виджетов обновляется вдвое чаще (60 раз в секунду вместо 30),\nпока двигаешь мышь, окна или идут живые обои: плавнее, но больше нагрузки.": [
   "On — widget glass refreshes twice as often (60 times a second instead of 30)\nwhile you move the mouse or windows or live wallpaper is playing: smoother, but heavier.",
@@ -262,5 +262,27 @@
  "С любой темой. Живой: летит по ветру, ложится на виджеты и вниз экрана. Махни мышью — и снег сметёт, потащи виджет — осыплется. В игре и под развёрнутым окном стоит": ["Works with any theme. Alive: drifts with the wind, settles on widgets and along the bottom of the screen. Swipe the mouse to sweep it away, drag a widget to shake it off. Paused in games and under a maximized window", "З будь-якою темою. Живий: летить за вітром, лягає на віджети й униз екрана. Махни мишею — і сніг змете, потягни віджет — обсиплеться. У грі та під розгорнутим вікном стоїть", "Con cualquier tema. Viva: vuela con el viento, se posa en los widgets y abajo en la pantalla. Mueve el ratón para barrerla, arrastra un widget y se caerá. Se detiene en juegos y bajo una ventana maximizada"],
  "Сила снегопада": ["Snowfall intensity", "Сила снігопаду", "Intensidad de la nevada"], "Больше снега — быстрее растут сугробы": ["More snow makes drifts grow faster", "Більше снігу — швидше ростуть замети", "Más nieve hace crecer antes los montones"],
  "Идёт снег": ["Falling snow", "Іде сніг", "Cae nieve"], "Летит по ветру над обоями": ["Drifts in the wind over the wallpaper", "Летить за вітром над шпалерами", "Vuela con el viento sobre el fondo"], "Махни мышью — и снег сметёт, потащи виджет — осыплется": ["Swipe the mouse to sweep it away, drag a widget to shake it off", "Махни мишею — і сніг змете, потягни віджет — обсиплеться", "Mueve el ratón para barrerla, arrastra un widget y se caerá"], "Снег внизу экрана": ["Snow at the bottom of the screen", "Сніг унизу екрана", "Nieve en la parte inferior"], "Уходит, когда выезжает панель задач": ["Hides when the taskbar slides out", "Ховається, коли виїжджає панель завдань", "Se oculta cuando aparece la barra de tareas"], "С любой темой. В игре и под развёрнутым окном снег стоит": ["Works with any theme. Snow pauses in games and under a maximized window", "З будь-якою темою. У грі та під розгорнутим вікном сніг стоїть", "Con cualquier tema. La nieve se detiene en juegos y bajo una ventana maximizada"], "Сугробы на виджетах": ["Snowdrifts on widgets", "Замети на віджетах", "Nieve sobre los widgets"],
- "Папка с логами": ["Logs folder", "Папка з логами", "Carpeta de registros"]
+ "Папка с логами": ["Logs folder", "Папка з логами", "Carpeta de registros"],
+ "Остров берёт их из уведомлений Windows. Telegram туда сам не пишет — включи в нём: Настройки → Уведомления и звуки → Использовать уведомления Windows. В Discord: Настройки → Уведомления → Включить уведомления на рабочем столе.": ["The island takes them from Windows notifications. Telegram does not send them there by default — turn it on: Settings → Notifications and Sounds → Use Windows notifications. In Discord: Settings → Notifications → Enable Desktop Notifications.", "Острів бере їх зі сповіщень Windows. Telegram туди сам не пише — увімкни в ньому: Налаштування → Сповіщення та звуки → Використовувати сповіщення Windows. У Discord: Налаштування → Сповіщення → Увімкнути сповіщення на робочому столі.", "La isla los toma de las notificaciones de Windows. Telegram no las envía por defecto: actívalo en Ajustes → Notificaciones y sonidos → Usar notificaciones de Windows. En Discord: Ajustes → Notificaciones → Activar notificaciones de escritorio."],
+ "Заряд": ["Battery", "Заряд", "Batería"],
+ "Сколько заряда у мыши, наушников, клавиатуры и геймпада. Видит Bluetooth, геймпады Xbox и приёмники AJAZZ, Compx и Logitech": ["Battery level of your mouse, headphones, keyboard and gamepad. Sees Bluetooth, Xbox gamepads and AJAZZ, Compx and Logitech receivers", "Скільки заряду в миші, навушників, клавіатури та геймпада. Бачить Bluetooth, геймпади Xbox і приймачі AJAZZ, Compx та Logitech", "Batería del ratón, los auriculares, el teclado y el mando. Detecta Bluetooth, mandos Xbox y receptores AJAZZ, Compx y Logitech"],
+ "Видно устройства Bluetooth, геймпады Xbox и приёмники 2,4 ГГц AJAZZ, Compx и Logitech": ["Bluetooth devices, Xbox gamepads and AJAZZ, Compx and Logitech 2.4 GHz receivers are supported", "Видно пристрої Bluetooth, геймпади Xbox і приймачі 2,4 ГГц AJAZZ, Compx та Logitech", "Se detectan dispositivos Bluetooth, mandos Xbox y receptores de 2,4 GHz AJAZZ, Compx y Logitech"],
+ "Самый разряженный": ["Lowest only", "Найбільш розряджений", "El más bajo"],
+ "Мышь": ["Mouse", "Миша", "Ratón"],
+ "Клавиатура": ["Keyboard", "Клавіатура", "Teclado"],
+ "Наушники": ["Headphones", "Навушники", "Auriculares"],
+ "Геймпад": ["Gamepad", "Геймпад", "Mando"],
+ "Ноутбук": ["Laptop", "Ноутбук", "Portátil"],
+ "Телефон": ["Phone", "Телефон", "Teléfono"],
+ "Устройство": ["Device", "Пристрій", "Dispositivo"],
+ "спит": ["asleep", "спить", "en reposo"],
+ "спит · {}%": ["asleep · {}%", "спить · {}%", "en reposo · {}%"],
+ "спят": ["asleep", "сплять", "en reposo"],
+ "хватает": ["good", "вистачає", "bien"],
+ "пора зарядить": ["charge soon", "час зарядити", "cargar"],
+ "смотрю…": ["checking…", "дивлюся…", "buscando…"],
+ "Смотрю…": ["Checking…", "Дивлюся…", "Buscando…"],
+ "Устройств не видно": ["No devices found", "Пристроїв не видно", "Sin dispositivos"],
+ "Проверить сейчас": ["Check now", "Перевірити зараз", "Comprobar ahora"],
+ "Беспроводных устройств не видно. Подключи наушники, мышь или геймпад — заряд появится сам.": ["No wireless devices found. Connect headphones, a mouse or a gamepad and the battery level will appear.", "Бездротових пристроїв не видно. Підключи навушники, мишу або геймпад — заряд з'явиться сам.", "No se ven dispositivos inalámbricos. Conecta auriculares, ratón o mando y la batería aparecerá sola."]
 }

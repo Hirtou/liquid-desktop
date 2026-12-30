@@ -194,7 +194,9 @@ impl Gpu {
         unsafe {
             let (mut dev, mut ctx) = (None, None);
             let mut make = |kind| D3D11CreateDevice(None, kind, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx));
-            if let Err(e) = make(D3D_DRIVER_TYPE_HARDWARE) { // нет драйвера видеокарты — рисует процессор, но виджеты есть
+            // --warp: не трогать видеокарту совсем — проверить, не в драйвере ли дело
+            if std::env::args().any(|a| a == "--warp") { crate::log::line("видеокарта отключена (--warp) — рисую процессором"); make(D3D_DRIVER_TYPE_WARP)?; }
+            else if let Err(e) = make(D3D_DRIVER_TYPE_HARDWARE) { // нет драйвера видеокарты — рисует процессор, но виджеты есть
                 crate::log::line(&format!("видеокарта не отвечает ({e}) — рисую процессором"));
                 make(D3D_DRIVER_TYPE_WARP)?;
             }

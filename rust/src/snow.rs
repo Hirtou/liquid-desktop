@@ -159,13 +159,16 @@ impl Jet {
         (1.0 - (y - self.y).max(0.0) / (46.0 * s)).max(0.0)
     }
 }
-struct Air { wind: f32, t: f32, s: f32 }
+const SWIRL: [(f32, f32, f32, f32); 3] = [(0.0031, 0.0046, 0.33, 20.0), (-0.0094, 0.0071, 0.61, 12.0), (0.019, 0.023, 1.07, 6.0)];
+/// Фаза волны в момент t. Время копится сутками: в f32 шаг кадра на большом числе пропадает, поэтому оно f64.
+fn wave(w: f64, t: f64) -> f32 { (w * t).rem_euclid(std::f64::consts::TAU) as f32 }
+struct Air { wind: f32, ph: [f32; 3], s: f32 }
 impl Air {
     /// Скорость воздуха в точке: ветер, завихрения (без сжатия — снег не слипается в кучи) и комки.
     fn at(&self, x: f32, y: f32, puffs: &[Puff]) -> (f32, f32) {
         let (mut u, mut v) = (self.wind, 0.0);
-        for (kx, ky, w, a) in [(0.0031f32, 0.0046f32, 0.33f32, 20.0f32), (-0.0094, 0.0071, 0.61, 12.0), (0.019, 0.023, 1.07, 6.0)] {
-            let c = ((kx * x + ky * y) / self.s + w * self.t).cos() * a * self.s / kx.hypot(ky);
+        for ((kx, ky, _, a), ph) in SWIRL.into_iter().zip(self.ph) {
+            let c = ((kx * x + ky * y) / self.s + ph).cos() * a * self.s / kx.hypot(ky);
             u += c * ky; v -= c * kx;
         }
         for p in puffs {
@@ -208,7 +211,7 @@ fn pile(h: &mut [f32], i: usize, sum: f32) {
 }
 /// Сугроб на виджете.
 #[derive(Default)]
-pub struct Cap { h: Vec<f32>, shown: Vec<f32>, drawn: f32, hot: f32, touched: bool, pub lag: f32, lim: Vec<f32>, low: Vec<f32>, room: f32, pub last: Option<(Instant, (i32, i32))>, acc: f32 }
+pub struct Cap { h: Vec<f32>, shown: Vec<f32>, drawn: f64, hot: f64, touched: bool, pub lag: f32, lim: Vec<f32>, low: Vec<f32>, room: f32, pub last: Option<(Instant, (i32, i32))>, acc: f32 }
 impl Cap {
     fn fit(&mut self, wide: f32, g: &mut Rng) {
         let n = ((wide / CELL) as usize).max(8);
@@ -240,14 +243,14 @@ impl Cap {
     /// Снять долю снега в ячейке; сколько сняли.
     fn take(&mut self, i: usize, k: f32) -> f32 { let m = self.h[i] * k; self.h[i] -= m; self.touched = true; m }
     /// Пора ли перерисовать виджет. Снег сметают, сыплют или он ещё оседает — каждый кадр: на что ложатся комья, то и видно. Сам растёт — раз в секунду.
-    fn stale(&mut self, t: f32) -> bool {
+    fn stale(&mut self, t: f64) -> bool {
         if std::mem::take(&mut self.touched) { self.hot = t + 0.8; }
         let hot = (0.0..=0.8).contains(&(self.hot - t));
         let off = if self.shown.len() != self.h.len() { self.h.iter().fold(0.0, |m: f32, h| m.max(*h)) } else { self.h.iter().zip(&self.shown).fold(0.0, |m: f32, (a, b)| m.max((a - b).abs())) };
         let far = if hot || off > 0.6 { off > 0.12 && (t - self.drawn).abs() > 0.007 } else { off > 0.3 && (self.shown.len() != self.h.len() || (t - self.drawn).abs() > 1.0) };
         if far {
             // сугроб мягко проседает и нарастает вслед за настоящим, а не прыгает за кадр
-            let k = if self.shown.len() != self.h.len() { 1.0 } else { 1.0 - (-(t - self.drawn).clamp(0.0, 0.02) / 0.045).exp() };
+            let k = if self.shown.len() != self.h.len() { 1.0 } else { 1.0 - (-((t - self.drawn) as f32).clamp(0.0, 0.02) / 0.045).exp() };
             if k == 1.0 { self.shown = self.h.clone(); } else { for (s, h) in self.shown.iter_mut().zip(&self.h) { *s += (h - *s) * k; } }
             self.drawn = t;
         }
@@ -321,7 +324,7 @@ impl Draw {
 pub struct Sky {
     win: Option<(Option<HWND>, Surface, Draw)>, rect: (i32, i32, i32, i32), scale: f32, bits: Vec<Bit>, loose: Vec<Bit>, tick: u64, pub lag: f32, pub redraws: u32, pack: Pack, puffs: Vec<Puff>, ground: Vec<Ground>, items: Vec<Item>, rng: Rng, on: Parts, live: bool, shown: bool, fade: f32, rain: f32,
     front: Option<(Option<HWND>, Surface)>, over_shown: bool,
-    t: f32, last: Option<Instant>, mouse: Option<(f32, f32)>, real: Option<(f32, f32)>, vel: (f32, f32), over: ((i32, i32), bool), gust: (f32, f32, f32), slump: f32, calm: f32, power: f32, shift: f32, jet: Jet, pub paused: bool,
+    t: f64, last: Option<Instant>, mouse: Option<(f32, f32)>, real: Option<(f32, f32)>, vel: (f32, f32), over: ((i32, i32), bool), gust: (f64, f64, f32), slump: f64, calm: f32, power: f32, shift: f32, jet: Jet, pub paused: bool,
 }
 impl Sky {
     /// Четыре раза в секунду: идёт ли снег, на месте ли окно.
@@ -410,7 +413,7 @@ impl Sky {
     /// Прожить dt секунд; mouse — курсор, если он над столом.
     fn live(&mut self, dt: f32, mouse: Option<(f32, f32)>, wins: &mut [Win]) {
         if dt <= 0.0 { self.mouse = mouse; return; }
-        self.t += dt;
+        self.t += dt as f64;
         let to = |v: &mut f32, up: bool, secs: f32| *v = (*v + if up { dt } else { -dt } / secs).clamp(0.0, 1.0);
         to(&mut self.fade, self.live, 0.5);
         to(&mut self.rain, self.on.fall, 1.2);
@@ -421,12 +424,12 @@ impl Sky {
         let (w, h, s, t) = (self.rect.2 as f32, self.rect.3 as f32, self.scale, self.t);
         // порывы: раз в 12–35 с, 3–6 с, в любую сторону
         let g = &mut self.rng;
-        if t > self.gust.0 + self.gust.1 { self.gust = (t + g.range(12.0, 35.0), g.range(3.0, 6.0), g.range(70.0, 190.0) * if g.next() < 0.7 { 1.0 } else { -1.0 }); }
-        let blow = ((t - self.gust.0) / self.gust.1).clamp(0.0, 1.0);
+        if t > self.gust.0 + self.gust.1 { self.gust = (t + g.range(12.0, 35.0) as f64, g.range(3.0, 6.0) as f64, g.range(70.0, 190.0) * if g.next() < 0.7 { 1.0 } else { -1.0 }); }
+        let blow = ((t - self.gust.0) / self.gust.1).clamp(0.0, 1.0) as f32;
         let blow = (blow * std::f32::consts::PI).sin().powi(2) * self.gust.2;
-        let air = Air { wind: (10.0 + 14.0 * (t * 0.13).sin() + 6.0 * (t * 0.47).sin() + blow) * s, t, s };
+        let air = Air { wind: (10.0 + 14.0 * wave(0.13, t).sin() + 6.0 * wave(0.47, t).sin() + blow) * s, ph: SWIRL.map(|q| wave(q.2 as f64, t)), s };
         // снег то гуще, то реже
-        self.calm = 0.72 + 0.22 * (t * 0.045).sin() + 0.06 * (t * 0.21).sin();
+        self.calm = 0.72 + 0.22 * wave(0.045, t).sin() + 0.06 * wave(0.21, t).sin();
         // ползунок сдвинули — лишние тают на месте, новые проявляются по всему небу, а не валят полосой сверху
         if self.power != self.on.power { (self.power, self.shift) = (self.on.power, 1.0); }
         self.shift = (self.shift - dt).max(0.0);
@@ -692,7 +695,7 @@ impl Sky {
     fn slide(&mut self, wins: &mut [Win], spots: &[Spot]) {
         if self.t < self.slump { return; }
         let (g, first) = (&mut self.rng, self.slump == 0.0);
-        self.slump = self.t + g.range(14.0, 40.0);
+        self.slump = self.t + g.range(14.0, 40.0) as f64;
         if first || spots.is_empty() { return; }
         let q = &spots[(g.next() * spots.len() as f32) as usize % spots.len()];
         let cap = &mut wins[q.i].snow;
@@ -737,7 +740,7 @@ impl Sky {
     }
     fn show(&mut self, g: &Gpu, wins: &[Win]) {
         self.fill(false);
-        let (size, t, fade) = ((self.rect.2 as f32, self.rect.3 as f32), self.t % 3600.0, self.fade);
+        let (size, t, fade) = ((self.rect.2 as f32, self.rect.3 as f32), (self.t % 3600.0) as f32, self.fade);
         let Some((h, s, d)) = &self.win else { return };
         let r = d.go(g, s.target(), size, t, fade, &self.items).and_then(|_| s.flip());
         if let Err(e) = r { crate::log::line(&format!("снег: {e}")); }
@@ -924,6 +927,21 @@ mod power_test {
         s.ground = vec![Ground { x0: 0.0, base: h, step: 6.0, s: 1.0, h: vec![0.0; 321], lim: vec![500.0; 321], up: 1.0, wait: 0.0, bar: None }];
         for _ in 0..3600 { s.live(1.0 / 60.0, None, &mut []); }
         (s.ground[0].h.iter().sum::<f32>() * 6.0, s.bits.iter().filter(|b| b.on).count())
+    }
+    /// Программа работает неделю без перезапуска, экран 180 Гц: сметённый снег исчезает так же быстро, как после запуска.
+    #[test]
+    fn sweeps_after_a_week() {
+        let swept = |start: f64| {
+            let mut sky = Sky { t: start, ..Default::default() };
+            let mut c = Cap::default();
+            c.fit(300.0, &mut sky.rng);
+            c.stale(sky.t);
+            for i in 0..c.h.len() { c.take(i, 1.0); }
+            for _ in 0..36 { sky.t += (1.0f32 / 180.0) as f64; c.stale(sky.t); } // 0,2 с
+            c.shown.iter().fold(0.0, |m: f32, v| m.max(*v))
+        };
+        let (new, old) = (swept(1.0), swept(7.0 * 86400.0));
+        assert!(new < 0.5 && (new - old).abs() < 0.05, "после запуска осталось {new}, через неделю {old}");
     }
     #[test]
     fn stronger_grows_faster() {
